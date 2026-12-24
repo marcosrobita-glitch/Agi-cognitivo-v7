@@ -1,0 +1,935 @@
+// qnss.cpp — motor de inferencia QNSS completo, archivo único, C++17
+// Compilar: g++ -std=c++17 -O2 -pthread -o qnss qnss.cpp
+//   ./qnss --selftest
+//   ./qnss --gen /tmp/m
+//   ./qnss --run --dir /tmp/m --prompt "hola" --tokens 8
+//   ./qnss --run --dir /tmp/m --prompt "hola" --threads 1 --tokens 8   (determinismo)
+//
+// Formato de bloque cuantizado propio: escala f32, sin f16 (menos superficie de bug).
+//   Q8: 4 B escala + 32 int8  = 36 B
+//   Q4: 4 B escala + 16 B     = 20 B (dos nibbles por byte, valor = (q-8)*d)
+// Layout de pesos: [out][in] fila mayor, igual que GGUF. matvec plano.
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <cstdarg>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <list>
+#include <algorithm>
+#include <random>
+#include <chrono>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+// ============================ utilidades ============================
+static int g_fails = 0;
+#define CHECK(c, m) do { if (!(c)) { printf("  FALLA: %s  (%s:%d)\n", m, __FILE__, __LINE__); g_fails++; } } while (0)
+
+static void *xal(size_t n) {
+    void *p = nullptr;
+    if (posix_memalign(&p, 64, n ? n : 64) != 0) return nullptr;
+    return p;
+}
+static inline float silu(float x) { return x / (1.0f + expf(-x)); }
+static inline float rsqrt_(float x) { return 1.0f / sqrtf(x); }
+
+// ============================ tipos ============================
+enum : int { QT_F32 = 0, QT_Q8 = 1, QT_Q4 = 2 };
+enum { W_NORM1, W_Q, W_K, W_V, W_O, W_NORM2, W_GATE, W_UP, W_DOWN, W_BQ, W_BK, W_BV, NW };
+
+#pragma pack(push, 1)
+struct QBlk  { float d; int8_t  qs[32]; };
+struct Q4Blk { float d; uint8_t qs[16]; };
+#pragma pack(pop)
+
+struct Tensor { uint8_t *p = nullptr; int rows = 0, cols = 0, type = QT_F32; };
+
+struct Cfg {
+    int nLayers = 2, dModel = 128, nHeads = 8, nKvHeads = 2, headDim = 16,
+        dFF = 256, vocab = 128, ctx = 256, eos = 2, chunk = 128, nThreads = 4;
+    float ropeTheta = 1e6f, rmsEps = 1e-6f;
+    size_t budget = 512ull << 20;
+};
+
+// ============================ kernels ============================
+static void quantRowQ8(const float *x, QBlk *y, int n) {
+    for (int b = 0; b < n / 32; b++) {
+        const float *xb = x + b * 32;
+        float amax = 0;
+        for (int i = 0; i < 32; i++) amax = std::max(amax, fabsf(xb[i]));
+        const float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+        y[b].d = d;
+        for (int i = 0; i < 32; i++) y[b].qs[i] = (int8_t)lrintf(xb[i] * id);
+    }
+}
+static void quantRowQ4(const float *x, Q4Blk *y, int n) {
+    for (int b = 0; b < n / 32; b++) {
+        const float *xb = x + b * 32;
+        float amax = 0;
+        for (int i = 0; i < 32; i++) amax = std::max(amax, fabsf(xb[i]));
+        const float d = amax / 7.0f, id = d ? 1.0f / d : 0.0f;
+        y[b].d = d;
+        for (int j = 0; j < 16; j++) {
+            int lo = (int)lrintf(xb[j] * id) + 8;
+            int hi = (int)lrintf(xb[j + 16] * id) + 8;
+            lo = std::min(15, std::max(0, lo));
+            hi = std::min(15, std::max(0, hi));
+            y[b].qs[j] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
+static float dotQ8(const QBlk *a, const QBlk *b, int nb) {
+    float s = 0;
+    for (int i = 0; i < nb; i++) {
+        int32_t acc = 0;
+        for (int j = 0; j < 32; j++) acc += (int32_t)a[i].qs[j] * b[i].qs[j];
+        s += (float)acc * a[i].d * b[i].d;
+    }
+    return s;
+}
+static float dotQ4(const Q4Blk *a, const QBlk *b, int nb) {
+    float s = 0;
+    for (int i = 0; i < nb; i++) {
+        int32_t acc = 0;
+        for (int j = 0; j < 16; j++) {
+            acc += ((int)a[i].qs[j] & 0x0F) * b[i].qs[j];
+            acc += ((int)a[i].qs[j] >> 4) * b[i].qs[j + 16];
+        }
+        s += (float)(acc - 8 * 32) * a[i].d * b[i].d;
+    }
+    return s;
+}
+// y[o] = dot(fila_o de W, x)
+static float rowDot(const Tensor &W, int row, const QBlk *xq, const float *xf) {
+    const int nb = W.cols / 32;
+    switch (W.type) {
+    case QT_Q8: return dotQ8((const QBlk *)W.p + (size_t)row * nb, xq, nb);
+    case QT_Q4: return dotQ4((const Q4Blk *)W.p + (size_t)row * nb, xq, nb);
+    default: {
+        const float *r = (const float *)W.p + (size_t)row * W.cols;
+        float s = 0;
+        for (int i = 0; i < W.cols; i++) s += r[i] * xf[i];
+        return s;
+    }
+    }
+}
+static void rmsnorm(float *o, const float *x, const float *w, int n, float eps) {
+    float ss = 0;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    const float sc = rsqrt_(ss / (float)n + eps);
+    for (int i = 0; i < n; i++) o[i] = x[i] * sc * w[i];
+}
+static void softmax(float *x, int n) {
+    float m = x[0];
+    for (int i = 1; i < n; i++) m = std::max(m, x[i]);
+    float s = 0;
+    for (int i = 0; i < n; i++) { x[i] = expf(x[i] - m); s += x[i]; }
+    const float iv = 1.0f / s;
+    for (int i = 0; i < n; i++) x[i] *= iv;
+}
+
+// ============================ thread pool ============================
+using Task = void (*)(void *, int);
+
+class Pool {
+public:
+    explicit Pool(int n) : n_(n) {
+        if (n_ > 1) { th_.resize(n_); for (int i = 0; i < n_; i++) pthread_create(&th_[i], nullptr, worker, this); }
+    }
+    ~Pool() {
+        { std::lock_guard<std::mutex> l(m_); stop_ = true; gen_++; cvJob_.notify_all(); }
+        for (auto &t : th_) pthread_join(t, nullptr);
+    }
+    void run(Task fn, void *arg, int items) {
+        if (items <= 0) return;
+        if (n_ <= 1 || items == 1) { for (int i = 0; i < items; i++) fn(arg, i); return; }
+        std::unique_lock<std::mutex> l(m_);
+        fn_ = fn; arg_ = arg; items_ = items; next_ = 0; active_ = n_; gen_++;
+        cvJob_.notify_all();
+        cvDone_.wait(l, [&] { return active_ == 0; });
+    }
+private:
+    static void *worker(void *self) {
+        Pool *p = (Pool *)self;
+        int my = 0;
+        std::unique_lock<std::mutex> l(p->m_);
+        for (;;) {
+            p->cvJob_.wait(l, [&] { return p->stop_ || p->gen_ != my; });
+            if (p->stop_) return nullptr;
+            my = p->gen_;
+            l.unlock();
+            for (;;) {
+                int it;
+                { std::lock_guard<std::mutex> g(p->m_); if (p->next_ >= p->items_) break; it = p->next_++; }
+                p->fn_(p->arg_, it);
+            }
+            l.lock();
+            if (--p->active_ == 0) p->cvDone_.notify_one();
+        }
+    }
+    int n_ = 1; std::vector<pthread_t> th_;
+    std::mutex m_; std::condition_variable cvJob_, cvDone_;
+    Task fn_ = nullptr; void *arg_ = nullptr; int items_ = 0, next_ = 0, active_ = 0, gen_ = 0; bool stop_ = false;
+};
+
+// ============================ scratch ============================
+struct SeqBuf { float *xn, *q, *k, *v, *attn, *gate, *up, *down; };
+struct ThrBuf { void *xq; float *scores; };
+
+class Scratch {
+public:
+    explicit Scratch(const Cfg &c) : c_(c) {
+        xqB_ = ((size_t)c_.dFF / 32 + 2) * sizeof(QBlk) + 64;
+        const size_t seqN = (size_t)c_.dModel * 5 + (size_t)c_.nHeads * c_.headDim * 2
+                          + (size_t)c_.nKvHeads * c_.headDim * 2 + (size_t)c_.dFF * 2;
+        const size_t thrN = xqB_ + sizeof(float) * (size_t)c_.ctx;
+        total_ = 128 + seqN * sizeof(float) + thrN * c_.nThreads;
+        if (total_ > c_.budget / 2) { fprintf(stderr, "scratch excede presupuesto\n"); exit(2); }
+        arena_ = (uint8_t *)xal(total_);
+        if (!arena_) { fprintf(stderr, "sin memoria para scratch\n"); exit(2); }
+        seq_ = carveSeq();
+        thr_.resize(c_.nThreads);
+        for (int i = 0; i < c_.nThreads; i++) thr_[i] = carveThr();
+    }
+    ~Scratch() { free(arena_); }
+    SeqBuf &seq() { return seq_; }
+    ThrBuf &thr(int i) { return thr_[i]; }
+    int threads() const { return c_.nThreads; }
+    size_t bytes() const { return total_; }
+private:
+    float *take(size_t n) {
+        off_ = (off_ + 63) & ~(size_t)63;
+        float *p = (float *)(arena_ + off_);
+        off_ += n * sizeof(float);
+        return p;
+    }
+    SeqBuf carveSeq() {
+        SeqBuf s{};
+        s.xn = take(c_.dModel); s.down = take(c_.dModel); s.gate = take(c_.dFF);
+        s.up = take(c_.dFF);
+        s.q = take((size_t)c_.nHeads * c_.headDim); s.attn = take((size_t)c_.nHeads * c_.headDim);
+        s.k = take((size_t)c_.nKvHeads * c_.headDim); s.v = take((size_t)c_.nKvHeads * c_.headDim);
+        return s;
+    }
+    ThrBuf carveThr() {
+        ThrBuf t{};
+        off_ = (off_ + 63) & ~(size_t)63;
+        t.xq = arena_ + off_; off_ += xqB_;
+        t.scores = take(c_.ctx);
+        return t;
+    }
+    Cfg c_; uint8_t *arena_ = nullptr; size_t off_ = 0, xqB_ = 0, total_ = 0;
+    SeqBuf seq_{}; std::vector<ThrBuf> thr_;
+};
+
+// ============================ KV ============================
+class KV {
+public:
+    KV(int L, int kv, int hd, int ctx) : L_(L), kv_(kv), hd_(hd), ctx_(ctx), row_((size_t)kv * hd) {
+        k_.assign((size_t)L * ctx * row_, 0.0f);
+        v_.assign((size_t)L * ctx * row_, 0.0f);
+    }
+    int len() const { return len_; }
+    int cap() const { return ctx_; }
+    int room() const { return ctx_ - len_; }
+    float *kp(int l, int p) { return k_.data() + ((size_t)l * ctx_ + p) * row_; }
+    float *vp(int l, int p) { return v_.data() + ((size_t)l * ctx_ + p) * row_; }
+    bool adv(int n) { if (n < 0 || room() < n) return false; len_ += n; return true; }
+    void reset() { len_ = 0; }
+    size_t bytes() const { return (k_.size() + v_.size()) * sizeof(float); }
+private:
+    int L_, kv_, hd_, ctx_, len_ = 0; size_t row_;
+    std::vector<float> k_, v_;
+};
+
+// ============================ RoPE ============================
+class RoPE {
+public:
+    RoPE(int hd, float th, int maxp) : hd_(hd), half_(hd / 2), cos_(nullptr), sin_(nullptr) {
+        cos_ = (float *)xal(sizeof(float) * (size_t)maxp * half_);
+        sin_ = (float *)xal(sizeof(float) * (size_t)maxp * half_);
+        for (int p = 0; p < maxp; p++)
+            for (int i = 0; i < half_; i++) {
+                const float f = powf(th, -2.0f * i / hd_);
+                const float a = p * f;
+                cos_[(size_t)p * half_ + i] = cosf(a);
+                sin_[(size_t)p * half_ + i] = sinf(a);
+            }
+    }
+    ~RoPE() { free(cos_); free(sin_); }
+    void apply(float *x, int pos) const {
+        const float *c = cos_ + (size_t)pos * half_, *s = sin_ + (size_t)pos * half_;
+        for (int i = 0; i < half_; i++) {
+            const float a = x[2 * i], b = x[2 * i + 1];
+            x[2 * i] = a * c[i] - b * s[i];
+            x[2 * i + 1] = a * s[i] + b * c[i];
+        }
+    }
+private:
+    int hd_, half_; float *cos_, *sin_;
+};
+
+// ============================ FSS ============================
+class FSS {
+public:
+    ~FSS() { if (fd_ >= 0) close(fd_); }
+    bool openDir(const std::string &d) {
+        dir_ = d;
+        fd_ = ::open((d + "/embedding.bin").c_str(), O_RDONLY);
+        return fd_ >= 0;
+    }
+    bool readWhole(const std::string &name, void *dst, size_t n) const {
+        const std::string path = dir_ + "/" + name;
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        const size_t got = fread(dst, 1, n, f);
+        fclose(f);
+        return got == n;
+    }
+    size_t sizeOf(const std::string &name) const {
+        struct stat st;
+        if (stat((dir_ + "/" + name).c_str(), &st) != 0) return 0;
+        return (size_t)st.st_size;
+    }
+    // filas del embedding, acceso aleatorio
+    bool readEmbRows(const std::vector<int> &rows, float *out, int d, size_t rowBytes) const {
+        for (size_t i = 0; i < rows.size(); i++) {
+            const off_t off = (off_t)rows[i] * (off_t)rowBytes;
+            if (pread(fd_, out + i * d, rowBytes, off) != (ssize_t)rowBytes) return false;
+        }
+        return true;
+    }
+private:
+    std::string dir_; int fd_ = -1;
+};
+
+// ============================ capa cargada ============================
+struct Slot {
+    std::vector<Tensor> w;
+    std::vector<uint8_t> arena;
+    int layer = -1; bool ready = false, busy = false;
+};
+
+// ============================ sampler ============================
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed ? seed : 88172645463325252ull) {}
+    uint64_t next() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+    float f() { return (float)((next() >> 40) & 0xFFFFFF) / 16777216.0f; }
+};
+
+static int sampleToken(float *logits, int n, float temp, float topP, int topK, Rng &rng) {
+    const float it = 1.0f / std::max(temp, 1e-4f);
+    for (int i = 0; i < n; i++) logits[i] *= it;
+
+    topK = (topK > 0 && topK < n) ? topK : n;
+    std::vector<int> idx(topK, -1);
+    for (int v = 0; v < n; v++) {
+        if (idx[topK - 1] >= 0 && logits[v] <= logits[idx[topK - 1]]) continue;
+        int j = topK - 1;
+        while (j > 0 && (idx[j - 1] < 0 || logits[v] > logits[idx[j - 1]])) { idx[j] = idx[j - 1]; j--; }
+        idx[j] = v;
+    }
+    int k = 0;
+    while (k < topK && idx[k] >= 0) k++;
+    if (k == 0) return 0;
+
+    float mx = logits[idx[0]], sum = 0;
+    for (int i = 0; i < k; i++) { const float e = expf(logits[idx[i]] - mx); logits[idx[i]] = e; sum += e; }
+    for (int i = 0; i < k; i++) logits[idx[i]] /= sum;
+
+    float cum = 0;
+    int keep = k;
+    for (int i = 0; i < k; i++) { cum += logits[idx[i]]; if (cum >= topP) { keep = i + 1; break; } }
+    float ren = 0;
+    for (int i = 0; i < keep; i++) ren += logits[idx[i]];
+    float r = rng.f() * ren, acc = 0;
+    for (int i = 0; i < keep; i++) { acc += logits[idx[i]]; if (r <= acc) return idx[i]; }
+    return idx[keep - 1];
+}
+
+// ============================ motor ============================
+struct Audit {
+    int prompt = 0, gen = 0; double prefillMs = 0, decodeMs = 0;
+    std::vector<int> ids; size_t ramMB = 0;
+};
+
+class Engine {
+public:
+    Engine(const Cfg &c, const std::string &dir);
+    ~Engine();
+    bool load();
+    bool prefill(const std::vector<int> &toks, float *lastOut);
+    bool decodeOne(int tok, float *hiddenOut);
+    int projectToVocab(const float *hidden, float *logits);
+    std::vector<int> generate(const std::string &prompt, int maxTok, float temp, float topP, int topK, uint64_t seed, Audit &a);
+    const Cfg &cfg() const { return c_; }
+    bool selfTestKernels();
+
+private:
+    bool loadSlot(int layer, Slot *s);
+    bool acquire(int layer, Slot **out);
+    void release(Slot *s);
+    static void *prefetchMain(void *self);
+    bool embedRows(const std::vector<int> &toks, float *out);
+    bool block(float *hidden, int n, int layer, int pos0, bool prefill);
+    static void mvTask(void *arg, int k);
+    static void attnTask(void *arg, int k);
+    size_t tensorBytes(int rows, int cols, int type) const;
+    size_t slotArenaBytes() const;
+
+    Cfg c_; FSS fss_; std::string dir_;
+    Slot slot_[2];
+    std::mutex wm_; std::condition_variable wcv_;
+    int prefetchReq_ = -1; bool run_ = true;
+    std::thread pref_;
+    KV *kv_ = nullptr; RoPE *rope_ = nullptr; Scratch *sc_ = nullptr; Pool *pool_ = nullptr;
+    Tensor emb_, head_, onorm_;
+    struct RowLRU {
+        std::list<int> l; std::unordered_map<int, std::list<int>::iterator> m;
+        std::unordered_map<int, std::vector<float>> d; size_t cap = 2048;
+        const float *get(int k) { auto it = m.find(k); return it == m.end() ? nullptr : d[k].data(); }
+        void put(int k, const float *src, int n) {
+            if (m.count(k)) { l.erase(m[k]); } else if (l.size() >= cap) { d.erase(l.back()); m.erase(l.back()); l.pop_back(); }
+            d[k].assign(src, src + n); l.push_front(k); m[k] = l.begin();
+        }
+    } lru_;
+};
+
+size_t Engine::tensorBytes(int rows, int cols, int type) const {
+    const size_t nb = (size_t)cols / 32;
+    switch (type) {
+    case QT_Q8: return (size_t)rows * nb * sizeof(QBlk);
+    case QT_Q4: return (size_t)rows * nb * sizeof(Q4Blk);
+    default: return (size_t)rows * cols * sizeof(float);
+    }
+}
+size_t Engine::slotArenaBytes() const {
+    const int d = c_.dModel, H = c_.nHeads, KVh = c_.nKvHeads, hd = c_.headDim, F = c_.dFF;
+    size_t n = 0;
+    n += tensorBytes(1, d, QT_F32) * 2;
+    n += tensorBytes(H * hd, d, QT_Q4);
+    n += tensorBytes(KVh * hd, d, QT_Q4) * 2;
+    n += tensorBytes(d, H * hd, QT_Q4);
+    n += tensorBytes(F, d, QT_Q4) * 2;
+    n += tensorBytes(d, F, QT_Q4);
+    n += tensorBytes(1, H * hd, QT_F32) + tensorBytes(1, KVh * hd, QT_F32) * 2;
+    return n + 4096;
+}
+
+Engine::Engine(const Cfg &c, const std::string &dir) : c_(c), dir_(dir) {}
+Engine::~Engine() {
+    { std::lock_guard<std::mutex> l(wm_); run_ = false; prefetchReq_ = -2; wcv_.notify_all(); }
+    if (pref_.joinable()) pref_.join();
+    delete kv_; delete rope_; delete sc_; delete pool_;
+    free(emb_.p); free(head_.p); free(onorm_.p);
+}
+
+bool Engine::load() {
+    if (c_.dModel % 32 || c_.dFF % 32 || c_.nHeads % c_.nKvHeads || c_.headDim % 2) {
+        fprintf(stderr, "config invalida\n"); return false;
+    }
+    if (!fss_.openDir(dir_)) { fprintf(stderr, "no se puede abrir %s/embedding.bin\n", dir_.c_str()); return false; }
+
+    const size_t embBytes = fss_.sizeOf("embedding.bin");
+    const size_t want = tensorBytes(c_.vocab, c_.dModel, QT_Q4);
+    if (embBytes != want) { fprintf(stderr, "embedding.bin: %zu bytes, esperado %zu\n", embBytes, want); return false; }
+    const size_t headBytes = fss_.sizeOf("output.bin");
+    if (headBytes != want) { fprintf(stderr, "output.bin: %zu bytes, esperado %zu\n", headBytes, want); return false; }
+
+    emb_.p = (uint8_t *)xal(want); emb_.rows = c_.vocab; emb_.cols = c_.dModel; emb_.type = QT_Q4;
+    head_.p = (uint8_t *)xal(want); head_.rows = c_.vocab; head_.cols = c_.dModel; head_.type = QT_Q4;
+    onorm_.p = (uint8_t *)xal(sizeof(float) * c_.dModel);
+    onorm_.rows = 1; onorm_.cols = c_.dModel; onorm_.type = QT_F32;
+    if (!emb_.p || !head_.p || !onorm_.p) { fprintf(stderr, "sin memoria\n"); return false; }
+    if (!fss_.readWhole("embedding.bin", emb_.p, want)) { fprintf(stderr, "lectura embedding\n"); return false; }
+    if (!fss_.readWhole("output.bin", head_.p, want)) { fprintf(stderr, "lectura output\n"); return false; }
+    if (!fss_.readWhole("output_norm.bin", onorm_.p, sizeof(float) * c_.dModel)) { fprintf(stderr, "lectura output_norm\n"); return false; }
+
+    kv_ = new KV(c_.nLayers, c_.nKvHeads, c_.headDim, c_.ctx);
+    rope_ = new RoPE(c_.headDim, c_.ropeTheta, c_.ctx);
+    sc_ = new Scratch(c_);
+    pool_ = new Pool(c_.nThreads);
+
+    const size_t asz = slotArenaBytes();
+    for (auto &s : slot_) { s.arena.resize(asz); s.w.assign(NW, Tensor{}); }
+    pref_ = std::thread(prefetchMain, this);
+    return true;
+}
+
+bool Engine::loadSlot(int layer, Slot *s) {
+    const int d = c_.dModel, H = c_.nHeads, KVh = c_.nKvHeads, hd = c_.headDim, F = c_.dFF;
+    struct Spec { int rows, cols, type; };
+    const Spec spec[NW] = {
+        {1, d, QT_F32}, {H * hd, d, QT_Q4}, {KVh * hd, d, QT_Q4}, {KVh * hd, d, QT_Q4},
+        {d, H * hd, QT_Q4}, {1, d, QT_F32}, {F, d, QT_Q4}, {F, d, QT_Q4}, {d, F, QT_Q4},
+        {1, H * hd, QT_F32}, {1, KVh * hd, QT_F32}, {1, KVh * hd, QT_F32}
+    };
+    size_t off = 0;
+    for (int i = 0; i < NW; i++) {
+        const size_t nb = tensorBytes(spec[i].rows, spec[i].cols, spec[i].type);
+        s->w[i].p = s->arena.data() + off; s->w[i].rows = spec[i].rows;
+        s->w[i].cols = spec[i].cols; s->w[i].type = spec[i].type;
+        off += nb;
+    }
+    const std::string name = "blk." + std::to_string(layer) + ".bin";
+    if (fss_.sizeOf(name) != off) { fprintf(stderr, "%s: tamano inesperado\n", name.c_str()); return false; }
+    return fss_.readWhole(name, s->arena.data(), off);
+}
+
+bool Engine::acquire(int layer, Slot **out) {
+    if (layer < 0 || layer >= c_.nLayers) return false;
+    Slot *s = &slot_[layer & 1];
+    std::unique_lock<std::mutex> l(wm_);
+    wcv_.wait(l, [&] { return !s->busy; });
+    if (s->ready && s->layer == layer) { s->busy = true; l.unlock(); *out = s; return true; }
+    s->busy = true; s->ready = false;
+    l.unlock();
+    const bool ok = loadSlot(layer, s);
+    l.lock();
+    s->busy = false; s->layer = layer; s->ready = ok;
+    if (layer + 1 < c_.nLayers) prefetchReq_ = layer + 1;
+    wcv_.notify_all();
+    *out = s;
+    return ok;
+}
+void Engine::release(Slot *s) {
+    std::lock_guard<std::mutex> l(wm_);
+    s->busy = false;
+    wcv_.notify_all();
+}
+void *Engine::prefetchMain(void *self) {
+    Engine *e = (Engine *)self;
+    std::unique_lock<std::mutex> l(e->wm_);
+    for (;;) {
+        e->wcv_.wait(l, [&] { return !e->run_ || e->prefetchReq_ >= 0; });
+        if (!e->run_) return nullptr;
+        const int L = e->prefetchReq_; e->prefetchReq_ = -1;
+        if (L < 0 || L >= e->c_.nLayers) continue;
+        Slot *s = &e->slot_[L & 1];
+        e->wcv_.wait(l, [&] { return !s->busy; });
+        if (s->ready && s->layer == L) continue;
+        s->busy = true; s->ready = false;
+        l.unlock();
+        e->loadSlot(L, s);
+        l.lock();
+        s->busy = false; s->layer = L; s->ready = true;
+        e->wcv_.notify_all();
+    }
+}
+
+struct MVArg { float *out; const Tensor *w; const float *x; Scratch *sc; Pool *pool; int nt; };
+void Engine::mvTask(void *arg, int k) {
+    MVArg *a = (MVArg *)arg;
+    QBlk *xq = (QBlk *)a->sc->thr(k).xq;
+    if (a->w->type != QT_F32) quantRowQ8(a->x, xq, a->w->cols);
+    for (int r = k; r < a->w->rows; r += a->nt)
+        a->out[r] = rowDot(*a->w, r, xq, a->x);
+}
+static void matvec(Pool &p, Scratch &s, float *out, const Tensor &w, const float *x) {
+    MVArg a{ out, &w, x, &s, &p, 0 };
+    a.nt = std::min(s.threads(), w.rows);
+    p.run(Engine::mvTask, &a, a.nt);
+}
+
+struct AttnArg {
+    Engine *e; int layer, t, pos0; const float *q; float *out; float scale; int nt;
+};
+void Engine::attnTask(void *arg, int k) {
+    AttnArg *a = (AttnArg *)arg;
+    Engine *e = a->e;
+    const int H = e->c_.nHeads, KVh = e->c_.nKvHeads, hd = e->c_.headDim;
+    const int grp = H / KVh;
+    float *scores = e->sc_->thr(k).scores;
+    for (int h = k; h < H; h += a->nt) {
+        const int kh = h / grp;
+        const float *qv = a->q + (size_t)h * hd;
+        const int nk = a->pos0 + a->t + 1;
+        for (int j = 0; j < nk; j++) {
+            const float *kv = e->kv_->kp(a->layer, j) + (size_t)kh * hd;
+            float s = 0;
+            for (int i = 0; i < hd; i++) s += qv[i] * kv[i];
+            scores[j] = s * a->scale;
+        }
+        softmax(scores, nk);
+        float *ov = a->out + (size_t)h * hd;
+        memset(ov, 0, sizeof(float) * hd);
+        for (int j = 0; j < nk; j++) {
+            const float w = scores[j];
+            const float *vv = e->kv_->vp(a->layer, j) + (size_t)kh * hd;
+            for (int i = 0; i < hd; i++) ov[i] += w * vv[i];
+        }
+    }
+}
+
+bool Engine::block(float *hidden, int n, int layer, int pos0, bool prefill) {
+    (void)prefill;
+    Slot *s = nullptr;
+    if (!acquire(layer, &s)) return false;
+    const int d = c_.dModel, H = c_.nHeads, KVh = c_.nKvHeads, hd = c_.headDim, F = c_.dFF;
+    const float scale = 1.0f / sqrtf((float)hd);
+    SeqBuf &b = sc_->seq();
+
+    for (int t = 0; t < n; t++) {
+        float *xt = hidden + (size_t)t * d;
+        rmsnorm(b.xn, xt, (const float *)s->w[W_NORM1].p, d, c_.rmsEps);
+
+        matvec(*pool_, *sc_, b.q, s->w[W_Q], b.xn);
+        matvec(*pool_, *sc_, b.k, s->w[W_K], b.xn);
+        matvec(*pool_, *sc_, b.v, s->w[W_V], b.xn);
+
+        const float *bq = (const float *)s->w[W_BQ].p, *bk = (const float *)s->w[W_BK].p, *bv = (const float *)s->w[W_BV].p;
+        for (int i = 0; i < H * hd; i++) b.q[i] += bq[i];
+        for (int i = 0; i < KVh * hd; i++) b.k[i] += bk[i];
+        for (int i = 0; i < KVh * hd; i++) b.v[i] += bv[i];
+
+        const int pos = pos0 + t;
+        for (int h = 0; h < H; h++) rope_->apply(b.q + (size_t)h * hd, pos);
+        for (int h = 0; h < KVh; h++) rope_->apply(b.k + (size_t)h * hd, pos);
+        memcpy(kv_->kp(layer, pos), b.k, sizeof(float) * KVh * hd);
+        memcpy(kv_->vp(layer, pos), b.v, sizeof(float) * KVh * hd);
+
+        AttnArg aa{ this, layer, t, pos0, b.q, b.attn, scale, std::min(sc_->threads(), H) };
+        pool_->run(attnTask, &aa, aa.nt);
+
+        matvec(*pool_, *sc_, b.down, s->w[W_O], b.attn);
+        for (int i = 0; i < d; i++) xt[i] += b.down[i];
+
+        rmsnorm(b.xn, xt, (const float *)s->w[W_NORM2].p, d, c_.rmsEps);
+        matvec(*pool_, *sc_, b.gate, s->w[W_GATE], b.xn);
+        matvec(*pool_, *sc_, b.up, s->w[W_UP], b.xn);
+        for (int i = 0; i < F; i++) b.gate[i] = silu(b.gate[i]) * b.up[i];
+        matvec(*pool_, *sc_, b.down, s->w[W_DOWN], b.gate);
+        for (int i = 0; i < d; i++) xt[i] += b.down[i];
+    }
+    release(s);
+    return true;
+}
+
+bool Engine::embedRows(const std::vector<int> &toks, float *out) {
+    const int d = c_.dModel;
+    const size_t rowB = tensorBytes(1, d, QT_Q4);
+    std::vector<int> miss;
+    for (int t : toks) if (!lru_.get(t)) miss.push_back(t);
+    if (!miss.empty()) {
+        std::vector<Q4Blk> buf(miss.size() * (size_t)(d / 32));
+        if (!fss_.readEmbRows(miss, (float *)buf.data(), d, rowB)) return false;
+        for (size_t i = 0; i < miss.size(); i++) lru_.put(miss[i], (const float *)(buf.data() + i * (d / 32)), d / 32 * 8);
+    }
+    for (size_t t = 0; t < toks.size(); t++) {
+        const float *src = lru_.get(toks[t]);
+        if (!src) return false;
+        memcpy(out + t * d, src, sizeof(float) * d);
+    }
+    return true;
+}
+
+bool Engine::prefill(const std::vector<int> &toks, float *lastOut) {
+    const int d = c_.dModel;
+    std::vector<int> tk = toks;
+    if ((int)tk.size() > kv_->cap()) tk.erase(tk.begin(), tk.end() - kv_->cap());
+    kv_->reset();
+
+    std::vector<float> h((size_t)tk.size() * d);
+    if (!embedRows(tk, h.data())) return false;
+
+    for (size_t off = 0; off < tk.size(); off += c_.chunk) {
+        const int n = (int)std::min<size_t>(c_.chunk, tk.size() - off);
+        const int pos0 = kv_->len();
+        for (int l = 0; l < c_.nLayers; l++)
+            if (!block(h.data() + off * d, n, l, pos0, true)) return false;
+        if (!kv_->adv(n)) return false;
+    }
+    memcpy(lastOut, h.data() + (tk.size() - 1) * d, sizeof(float) * d);
+    return true;
+}
+
+bool Engine::decodeOne(int tok, float *hiddenOut) {
+    const int d = c_.dModel;
+    std::vector<int> one{tok};
+    if (!embedRows(one, hiddenOut)) return false;
+    const int pos = kv_->len();
+    for (int l = 0; l < c_.nLayers; l++)
+        if (!block(hiddenOut, 1, l, pos, false)) return false;
+    return kv_->adv(1);
+}
+
+int Engine::projectToVocab(const float *hidden, float *logits) {
+    const int d = c_.dModel;
+    std::vector<float> nrm(d);
+    rmsnorm(nrm.data(), hidden, (const float *)onorm_.p, d, c_.rmsEps);
+    const int rows = 4096;
+    for (int v0 = 0; v0 < c_.vocab; v0 += rows) {
+        const int n = std::min(rows, c_.vocab - v0);
+        Tensor sub = head_; sub.p = head_.p + (size_t)v0 * tensorBytes(1, d, QT_Q4); sub.rows = n;
+        matvec(*pool_, *sc_, logits + v0, sub, nrm.data());
+    }
+    return c_.vocab;
+}
+
+std::vector<int> Engine::generate(const std::string &prompt, int maxTok, float temp,
+                                  float topP, int topK, uint64_t seed, Audit &a) {
+    std::vector<int> ids;
+    for (unsigned char ch : prompt) ids.push_back(1 + (ch % (c_.vocab - 3)));
+    a.prompt = (int)ids.size();
+
+    const int d = c_.dModel;
+    std::vector<float> h(d);
+    auto t0 = std::chrono::steady_clock::now();
+    if (!prefill(ids, h.data())) { fprintf(stderr, "prefill fallo\n"); return {}; }
+    a.prefillMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::vector<float> logits(c_.vocab);
+    Rng rng(seed);
+    auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < maxTok; i++) {
+        projectToVocab(h.data(), logits.data());
+        const int nx = sampleToken(logits.data(), c_.vocab, temp, topP, topK, rng);
+        a.ids.push_back(nx);
+        if (nx == c_.eos) break;
+        if (kv_->room() <= 0) break;
+        if (!decodeOne(nx, h.data())) break;
+    }
+    a.decodeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    a.gen = (int)a.ids.size();
+    a.ramMB = (sc_->bytes() + kv_->bytes() + slotArenaBytes() * 2 + tensorBytes(c_.vocab, d, QT_Q4) * 2) >> 20;
+    return a.ids;
+}
+
+// ============================ tests ============================
+bool Engine::selfTestKernels() {
+    printf("[1] orientacion matvec (no cuadrada)\n");
+    {
+        const int OUT = 3, IN = 64;
+        Tensor W; W.rows = OUT; W.cols = IN; W.type = QT_F32;
+        W.p = (uint8_t *)xal(sizeof(float) * OUT * IN);
+        float x[IN];
+        for (int o = 0; o < OUT; o++)
+            for (int i = 0; i < IN; i++) ((float *)W.p)[o * IN + i] = 0.1f * (o + 1) + 0.01f * i;
+        for (int i = 0; i < IN; i++) x[i] = 0.5f - 0.02f * i;
+        double ref[OUT];
+        for (int o = 0; o < OUT; o++) {
+            double s = 0;
+            for (int i = 0; i < IN; i++) s += (double)((float *)W.p)[o * IN + i] * x[i];
+            ref[o] = s;
+        }
+        Cfg c = c_; c.nThreads = 2; c.dFF = 64; c.dModel = 64;
+        Scratch sc(c); Pool p(2);
+        float got[OUT];
+        matvec(p, sc, got, W, x);
+        for (int o = 0; o < OUT; o++) {
+            const double e = fabs(got[o] - ref[o]) / (fabs(ref[o]) + 1e-9);
+            CHECK(e < 1e-5, "matvec transpuesto o mal indexado");
+        }
+        free(W.p);
+    }
+    printf("[2] q4 roundtrip\n");
+    {
+        const int N = 64;
+        float src[N], dst[N];
+        for (int i = 0; i < N; i++) src[i] = sinf(i * 0.3f) * 2.0f;
+        std::vector<Q4Blk> blk(N / 32);
+        quantRowQ4(src, blk.data(), N);
+        for (int b = 0; b < N / 32; b++)
+            for (int j = 0; j < 16; j++) {
+                dst[b * 32 + j] = ((int)blk[b].qs[j] & 0x0F) == 0 ? -8 * blk[b].d : (((int)blk[b].qs[j] & 0x0F) - 8) * blk[b].d;
+                dst[b * 32 + j + 16] = (((int)blk[b].qs[j] >> 4) - 8) * blk[b].d;
+            }
+        float err = 0;
+        for (int i = 0; i < N; i++) err = std::max(err, fabsf(dst[i] - src[i]));
+        CHECK(err < 0.35f, "q4 pierde demasiado");
+    }
+    printf("[3] rope: pos 0 identidad y norma conservada\n");
+    {
+        RoPE r(16, 1e6f, 64);
+        float v[16];
+        for (int i = 0; i < 16; i++) v[i] = 0.1f * (i + 1);
+        float cp[16]; memcpy(cp, v, sizeof v);
+        r.apply(v, 0);
+        for (int i = 0; i < 16; i++) CHECK(fabsf(v[i] - cp[i]) < 1e-6f, "rope altero pos 0");
+        r.apply(v, 37);
+        float n0 = 0, n1 = 0;
+        for (int i = 0; i < 16; i++) { n0 += cp[i] * cp[i]; n1 += v[i] * v[i]; }
+        CHECK(fabsf(n0 - n1) / n0 < 1e-4f, "rope no conserva la norma");
+    }
+    printf("[4] softmax suma 1\n");
+    {
+        float s[5] = {1.f, -2.f, 0.5f, 3.f, 0.f};
+        softmax(s, 5);
+        float t = 0;
+        for (float x : s) t += x;
+        CHECK(fabsf(t - 1.0f) < 1e-5f, "softmax no normaliza");
+    }
+    printf("[5] KV no desborda\n");
+    {
+        KV k(1, 2, 16, 4);
+        CHECK(k.adv(4), "adv dentro de capacidad");
+        CHECK(!k.adv(1), "adv fuera de capacidad aceptado");
+        k.reset();
+        CHECK(k.room() == 4, "reset no libera");
+    }
+    printf("[6] sampling determinista con semilla\n");
+    {
+        float l1[8] = {1, 2, 3, 4, 3, 2, 1, 0};
+        float l2[8]; memcpy(l2, l1, sizeof l1);
+        Rng r1(1234), r2(1234);
+        CHECK(sampleToken(l1, 8, 0.8f, 0.9f, 8, r1) == sampleToken(l2, 8, 0.8f, 0.9f, 8, r2), "sampling no determinista");
+    }
+    return g_fails == 0;
+}
+
+// ============================ generador ============================
+static bool mkdirp(const std::string &d) { return mkdir(d.c_str(), 0755) == 0 || errno == EEXIST; }
+
+static void writeQ4File(const std::string &path, int rows, int cols, Rng &rng, float scale) {
+    const int nb = cols / 32;
+    std::vector<Q4Blk> blk((size_t)rows * nb);
+    std::vector<float> row(cols);
+    for (int r = 0; r < rows; r++) {
+        for (int i = 0; i < cols; i++) row[i] = (rng.f() * 2 - 1) * scale;
+        quantRowQ4(row.data(), blk.data() + (size_t)r * nb, cols);
+    }
+    FILE *f = fopen(path.c_str(), "wb");
+    fwrite(blk.data(), sizeof(Q4Blk), blk.size(), f);
+    fclose(f);
+}
+static void writeF32File(const std::string &path, int n, Rng &rng, float base, float jitter) {
+    FILE *f = fopen(path.c_str(), "wb");
+    for (int i = 0; i < n; i++) { float v = base + (rng.f() * 2 - 1) * jitter; fwrite(&v, 4, 1, f); }
+    fclose(f);
+}
+
+static bool genModel(const std::string &dir) {
+    if (!mkdirp(dir)) { fprintf(stderr, "no se puede crear %s\n", dir.c_str()); return false; }
+    Cfg c;
+    Rng rng(20261113);
+    for (int l = 0; l < c.nLayers; l++) {
+        const std::string p = dir + "/blk." + std::to_string(l) + ".bin";
+        FILE *f = fopen(p.c_str(), "wb");
+        if (!f) return false;
+        fclose(f);
+        std::vector<uint8_t> buf;
+        auto addF32 = [&](int n, float b, float j) {
+            const size_t o = buf.size(); buf.resize(o + n * 4);
+            for (int i = 0; i < n; i++) { float v = b + (rng.f() * 2 - 1) * j; memcpy(buf.data() + o + i * 4, &v, 4); }
+        };
+        auto addQ4 = [&](int rows, int cols, float sc) {
+            const int nb = cols / 32;
+            const size_t o = buf.size(); buf.resize(o + (size_t)rows * nb * sizeof(Q4Blk));
+            std::vector<float> row(cols);
+            for (int r = 0; r < rows; r++) {
+                for (int i = 0; i < cols; i++) row[i] = (rng.f() * 2 - 1) * sc;
+                quantRowQ4(row.data(), (Q4Blk *)(buf.data() + o + (size_t)r * nb * sizeof(Q4Blk)), cols);
+            }
+        };
+        addF32(c.dModel, 1.0f, 0.05f);
+        addQ4(c.nHeads * c.headDim, c.dModel, 0.12f);
+        addQ4(c.nKvHeads * c.headDim, c.dModel, 0.12f);
+        addQ4(c.nKvHeads * c.headDim, c.dModel, 0.12f);
+        addQ4(c.dModel, c.nHeads * c.headDim, 0.10f);
+        addF32(c.dModel, 1.0f, 0.05f);
+        addQ4(c.dFF, c.dModel, 0.09f);
+        addQ4(c.dFF, c.dModel, 0.09f);
+        addQ4(c.dModel, c.dFF, 0.06f);
+        addF32(c.nHeads * c.headDim, 0.0f, 0.02f);
+        addF32(c.nKvHeads * c.headDim, 0.0f, 0.02f);
+        addF32(c.nKvHeads * c.headDim, 0.0f, 0.02f);
+        f = fopen(p.c_str(), "wb");
+        fwrite(buf.data(), 1, buf.size(), f);
+        fclose(f);
+    }
+    writeQ4File(dir + "/embedding.bin", c.vocab, c.dModel, rng, 0.35f);
+    writeQ4File(dir + "/output.bin", c.vocab, c.dModel, rng, 0.35f);
+    writeF32File(dir + "/output_norm.bin", c.dModel, rng, 1.0f, 0.02f);
+    printf("modelo sintetico en %s (%d capas, d=%d, vocab=%d)\n", dir.c_str(), c.nLayers, c.dModel, c.vocab);
+    return true;
+}
+
+// ============================ main ============================
+static int runSelftest() {
+    printf("=== selftest de kernels ===\n");
+    Cfg c; c.nThreads = 2;
+    Engine e(c, "/tmp");
+    if (!e.selfTestKernels()) { printf("\n%d FALLO(S)\n", g_fails); return 1; }
+
+    printf("[7] determinismo end-to-end y chunking\n");
+    const std::string dir = "/tmp/qnss_selftest_model";
+    if (!genModel(dir)) return 1;
+
+    Cfg base = c; base.nThreads = 1; base.chunk = 256;
+    Engine a(base, dir);
+    if (!a.load()) { printf("carga fallo\n"); return 1; }
+    Audit au;
+    const auto r1 = a.generate("abc", 8, 0.0f, 1.0f, 1, 7, au);
+    CHECK(!r1.empty(), "generacion vacia");
+
+    Cfg base2 = base; base2.chunk = 3;
+    Engine b(base2, dir);
+    if (!b.load()) return 1;
+    Audit au2;
+    const auto r2 = b.generate("abc", 8, 0.0f, 1.0f, 1, 7, au2);
+    CHECK(r1 == r2, "chunking cambia el resultado");
+
+    Cfg base3 = base; base3.nThreads = 4;
+    Engine d(base3, dir);
+    if (!d.load()) return 1;
+    Audit au3;
+    const auto r3 = d.generate("abc", 8, 0.0f, 1.0f, 1, 7, au3);
+    CHECK(r1 == r3, "el numero de hilos cambia el resultado");
+
+    printf("\n%d fallo(s) de %d checks\n", g_fails, 7);
+    return g_fails ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    std::string mode, dir = "/tmp/qnss_model", prompt = "hola";
+    int toks = 16, threads = 4;
+    float temp = 0.8f, topP = 0.9f;
+    int topK = 40;
+    uint64_t seed = 42;
+
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        auto nxt = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : std::string(); };
+        if (a == "--selftest") mode = "test";
+        else if (a == "--gen") { mode = "gen"; dir = nxt(); }
+        else if (a == "--run") mode = "run";
+        else if (a == "--dir") dir = nxt();
+        else if (a == "--prompt") prompt = nxt();
+        else if (a == "--tokens") toks = atoi(nxt().c_str());
+        else if (a == "--threads") threads = atoi(nxt().c_str());
+        else if (a == "--temp") temp = atof(nxt().c_str());
+        else if (a == "--topk") topK = atoi(nxt().c_str());
+        else if (a == "--seed") seed = strtoull(nxt().c_str(), nullptr, 10);
+        else if (a == "-h" || a == "--help") {
+            printf("uso: qnss --selftest | --gen DIR | --run --dir DIR --prompt TEXTO [--tokens N] [--threads N]\n");
+            return 0;
+        }
+    }
+    if (mode.empty()) { printf("sin modo. usa --help\n"); return 1; }
+    if (mode == "test") return runSelftest();
+    if (mode == "gen") return genModel(dir) ? 0 : 1;
+
+    Cfg c; c.nThreads = threads;
+    Engine e(c, dir);
+    if (!e.load()) return 1;
+    Audit au;
+    const auto ids = e.generate(prompt, toks, temp, topP, topK, seed, au);
+    printf("prompt=%d prefill=%.1fms decode=%.1fms gen=%d ram=%zuMB\n",
+           au.prompt, au.prefillMs, au.decodeMs, au.gen, au.ramMB);
+    printf("ids:");
+    for (int v : ids) printf(" %d", v);
+    printf("\n");
+    return 0;
+}

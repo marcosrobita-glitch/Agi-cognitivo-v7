@@ -1,0 +1,149 @@
+// ============================================================================
+// QNSS Engine — Motor de inferencia completo
+// Orquesta: FSS Client + Dequantizer + LayerCache + Attention + FFN
+// ============================================================================
+#pragma once
+#include <string>
+#include <vector>
+#include <memory>
+#include <unordered_map>
+#include <atomic>
+#include "fssClient.hpp"
+#include "layerCache.hpp"
+#include "attention.hpp"
+#include "bpeTokenizer.hpp"
+
+namespace qnss {
+
+// ─── Configuración del modelo ────────────────────────────────────────
+struct ModelConfig {
+    std::string modelId;
+    std::string architecture = "qwen2";
+    int nLayers = 24;
+    int nHeads = 14;
+    int nKvHeads = 2;
+    int dModel = 896;
+    int dFF = 4864;
+    int vocabSize = 151936;
+    int contextLength = 32768;
+    float ropeTheta = 1000000.0f;
+    float rmsEps = 1e-6f;
+};
+
+// ─── Configuración del engine ────────────────────────────────────────
+struct EngineConfig {
+    size_t ramBudgetMB = 512;
+    int maxTokens = 128;
+    float temperature = 0.7f;
+    float topP = 0.9f;
+    int topK = 40;
+    bool verbose = true;
+};
+
+// ─── Auditoría de inferencia ─────────────────────────────────────────
+struct InferenceAudit {
+    int promptTokens = 0;
+    int generatedTokens = 0;
+    double prefillMs = 0;
+    double decodeMs = 0;
+    double totalMs = 0;
+    double tokensPerSec = 0;
+    size_t ramUsedMB = 0;
+    int kvCacheLen = 0;
+    uint64_t cacheHits = 0;
+    uint64_t cacheMisses = 0;
+    int evictions = 0;
+    std::vector<int> generatedTokenIds;
+};
+
+// ─── Motor QNSS ──────────────────────────────────────────────────────
+class QNSSEngine {
+public:
+    QNSSEngine(FSSClient& fss, const EngineConfig& cfg);
+    ~QNSSEngine();
+
+    // Cargar modelo (leer manifest del FSS).
+    bool loadModel(const std::string& modelId);
+
+    // Cargar tokenizer BPE desde el FSS.
+    bool loadTokenizer();
+
+    // Cargar LM Head (output_norm + output.weight) desde el FSS
+    bool loadLMHead();
+
+    // Inferencia completa (prefill + decode).
+    std::string infer(const std::string& prompt, InferenceAudit& audit);
+
+    // Estado
+    bool isLoaded() const { return loaded_; }
+    const ModelConfig& model() const { return model_; }
+    const EngineConfig& config() const { return cfg_; }
+
+private:
+    FSSClient& fss_;
+    EngineConfig cfg_;
+    ModelConfig model_;
+    bool loaded_ = false;
+
+    std::unique_ptr<LayerCache> cache_;
+    std::unique_ptr<MultiHeadAttention> attention_;
+    std::unique_ptr<KVCache> kvCache_;
+    std::unique_ptr<RoPE> rope_;
+
+    // Cache de filas del embedding (token_id → vector<float> de d_model)
+    // Evita re-descargar los 544 MB cada vez.
+    std::unordered_map<int, std::vector<float>> embRowCache_;
+    bool embFullLoaded_ = false;  // true si bajamos el embedding completo
+    std::vector<float> embFull_;   // el embedding completo (si está en RAM)
+
+    // BPE Tokenizer real (cargado del FSS)
+    BPETokenizer bpe_;
+
+    // LM Head y output norm (tensores especiales, cargados una vez)
+    bool lmHeadLoaded_ = false;
+    std::vector<float> outputNorm_;   // [d_model] RMSNorm final
+    std::vector<float> lmHead_;       // [vocab, d_model] proyección final
+
+
+
+    // Aplica el LM head al hidden para obtener logits
+    void projectToVocab(const std::vector<float>& hidden,
+                        std::vector<float>& logitsOut);
+
+    // ─── Carga de capas ────────────────────────────────────────────
+    // Carga una capa completa (todos sus tensores) desde cache o FSS.
+    CachedLayer* getLayer(int layerIndex);
+
+    // Prefill: procesa la secuencia completa del prompt.
+    void prefill(const std::vector<int>& tokens, std::vector<float>& lastHidden,
+                 InferenceAudit& audit);
+
+    // Decode: genera un token a la vez usando KV cache.
+    int decodeOne(int lastToken, std::vector<float>& lastHidden, InferenceAudit& audit);
+
+    // Ejecuta un bloque transformer completo.
+    void transformerBlock(
+        std::vector<float>& hidden,  // [seq_len, d_model]
+        int seq_len,
+        int blockIdx,
+        int startPos,
+        bool isPrefill,
+        InferenceAudit& audit
+    );
+
+    // ─── Sampleo ───────────────────────────────────────────────────
+    int sampleToken(const std::vector<float>& logits, float temp, float topP, int topK);
+
+    // ─── Tokenizer simplificado ────────────────────────────────────
+    // (por ahora: byte-level. Después: BPE real desde FSS)
+    std::vector<int> tokenize(const std::string& text);
+    std::string detokenize(int tokenId);
+    std::string detokenizeSequence(const std::vector<int>& ids);
+
+    // ─── Helpers ───────────────────────────────────────────────────
+    // Aplica RMSNorm + proyección usando un tensor del cache.
+    void applyLinear(const std::vector<float>& weights, const float* input,
+                     float* output, int outDim, int inDim);
+};
+
+} // namespace qnss

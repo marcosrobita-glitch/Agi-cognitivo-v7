@@ -1,0 +1,849 @@
+// ============================================================================
+// QNSS Engine implementation
+// ============================================================================
+#include "qnssEngine.hpp"
+#include "dequantizer.hpp"
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <algorithm>
+#include <chrono>
+
+namespace qnss {
+
+// ============================================================================
+// Constructor / Destructor
+// ============================================================================
+QNSSEngine::QNSSEngine(FSSClient& fss, const EngineConfig& cfg)
+    : fss_(fss), cfg_(cfg) {
+    cache_ = std::make_unique<LayerCache>(cfg_.ramBudgetMB);
+}
+
+QNSSEngine::~QNSSEngine() = default;
+
+// ============================================================================
+// loadModel — leer manifest y configurar todo
+// ============================================================================
+bool QNSSEngine::loadModel(const std::string& modelId) {
+    if (cfg_.verbose) std::cout << "[Engine] Cargando modelo " << modelId << "...\n";
+
+    // 1. Listar modelos fragmentados del FSS
+    std::string listResp = fss_.listFragmentedModels();
+    if (listResp.empty()) {
+        std::cerr << "[Engine] ❌ No hay modelos fragmentados en FSS\n";
+        return false;
+    }
+
+    // 2. Verificar que el modelo existe y traer su manifest vía /models/:id
+    std::string manifestResp = fss_.getManifest(modelId);
+    if (manifestResp.empty()) {
+        std::cerr << "[Engine] ❌ Modelo " << modelId << " no encontrado en FSS\n";
+        return false;
+    }
+
+    // 3. Configurar ModelConfig con valores conocidos (Qwen 2.5 0.5B)
+    // TODO: parsear manifest completo cuando el FSS lo devuelva como JSON estructurado
+    model_.modelId = modelId;
+    model_.architecture = "qwen2";
+    model_.nLayers = 24;
+    model_.nHeads = 14;
+    model_.nKvHeads = 2;
+    model_.dModel = 896;
+    model_.dFF = 4864;
+    model_.vocabSize = 151936;
+    model_.contextLength = 32768;
+    model_.ropeTheta = 1000000.0f;
+
+    // 4. Configurar attention
+    AttentionConfig attnCfg;
+    attnCfg.n_heads = model_.nHeads;
+    attnCfg.n_kv_heads = model_.nKvHeads;
+    attnCfg.d_model = model_.dModel;
+    attnCfg.d_head = model_.dModel / model_.nHeads;  // 64
+    attnCfg.max_seq_len = std::min(model_.contextLength, cfg_.maxTokens + 512);
+    attnCfg.rope_theta = model_.ropeTheta;
+    attnCfg.rms_eps = model_.rmsEps;
+
+    attention_ = std::make_unique<MultiHeadAttention>(attnCfg);
+    kvCache_ = std::make_unique<KVCache>(
+        model_.nLayers,
+        model_.nKvHeads,
+        attnCfg.d_head,
+        attnCfg.max_seq_len
+    );
+
+    loaded_ = true;
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] ✅ Modelo cargado:\n";
+        std::cout << "[Engine]    Layers:    " << model_.nLayers << "\n";
+        std::cout << "[Engine]    Heads:     " << model_.nHeads
+                  << " (KV: " << model_.nKvHeads << ")\n";
+        std::cout << "[Engine]    d_model:   " << model_.dModel << "\n";
+        std::cout << "[Engine]    d_ff:      " << model_.dFF << "\n";
+        std::cout << "[Engine]    vocab:     " << model_.vocabSize << "\n";
+        std::cout << "[Engine]    RAM budget: " << cfg_.ramBudgetMB << " MB\n";
+    }
+    return true;
+}
+
+// ============================================================================
+// loadTokenizer — descarga y carga tokenizer.json del FSS
+// ============================================================================
+bool QNSSEngine::loadTokenizer() {
+    if (cfg_.verbose) std::cout << "[Engine] 🔤 Cargando tokenizer del FSS...\n";
+
+    // Construir path al tokenizer (descarga directa por HTTP)
+    std::string url = "/api/fss/models/" + model_.modelId + "/tokenizer";
+
+    // Usar el FSSClient para descargar el JSON
+    // Necesitamos un método getRaw para descargar el JSON completo
+    std::string jsonPath = std::string(getenv("HOME") ?: ".") +
+                          "/.qnss-fss/fragments/" + model_.modelId + "/tokenizer.json";
+
+    // Verificar si existe localmente (ya lo bajamos antes)
+    std::ifstream f(jsonPath);
+    if (!f) {
+        std::cerr << "[Engine] ❌ tokenizer.json no existe en " << jsonPath << "\n";
+        std::cerr << "[Engine]    Descargalo con: curl ... > " << jsonPath << "\n";
+        return false;
+    }
+    f.close();
+
+    // Cargar con BPETokenizer
+    if (!bpe_.loadFromFile(jsonPath)) {
+        std::cerr << "[Engine] ❌ No se pudo cargar el tokenizer\n";
+        return false;
+    }
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] ✅ Tokenizer cargado: "
+                  << bpe_.vocabSize() << " tokens, BOS=" << bpe_.bosId()
+                  << ", EOS=" << bpe_.eosId() << "\n";
+    }
+    return true;
+}
+
+// ============================================================================
+// loadLMHead — carga output_norm + output.weight (lm_head)
+// ============================================================================
+bool QNSSEngine::loadLMHead() {
+    if (lmHeadLoaded_) return true;
+
+    if (cfg_.verbose) std::cout << "[Engine] 🎯 Cargando LM Head (output_norm + output.weight)...\n";
+
+    int d = model_.dModel;
+    int vocab = model_.vocabSize;
+
+    // ─── 1. Cargar output_norm (layer 9998) ───────────────────────
+    FSSLayer normLayer;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    if (!fss_.queryLayerRaw(model_.modelId, 9998, normLayer)) {
+        std::cerr << "[Engine] ❌ No se pudo cargar output_norm (layer 9998)\n";
+        return false;
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    for (const auto& t : normLayer.tensors) {
+        if (t.name == "output_norm.weight") {
+            size_t numElems = 1;
+            for (int dim : t.shape) numElems *= dim;
+            outputNorm_ = Dequantizer::dequantize(t.data, t.dtype, numElems);
+            break;
+        }
+    }
+    if (outputNorm_.empty()) {
+        std::cerr << "[Engine] ❌ output_norm.weight no encontrado\n";
+        return false;
+    }
+
+    // ─── 2. Cargar output.weight / lm_head (layer 9999) ──────────
+    // Si NO existe, activar WEIGHT TYING: usar token_embd.weight
+    // (Qwen 2.5 0.5B usa weight tying entre embed y lm_head)
+    FSSLayer headLayer;
+    bool headLoaded = fss_.queryLayerRaw(model_.modelId, 9999, headLayer);
+    auto t2 = std::chrono::high_resolution_clock::now();
+
+    if (headLoaded) {
+        for (const auto& t : headLayer.tensors) {
+            if (t.name == "output.weight" || t.name == "lm_head.weight") {
+                size_t numElems = 1;
+                for (int dim : t.shape) numElems *= dim;
+                lmHead_ = Dequantizer::dequantize(t.data, t.dtype, numElems);
+                break;
+            }
+        }
+    }
+
+    // ─── FALLBACK: Weight Tying ────────────────────────────────
+    if (lmHead_.empty()) {
+        if (cfg_.verbose) {
+            std::cout << "[Engine] 🔗 Weight Tying detectado: "
+                      << "usando token_embd.weight como lm_head\n";
+        }
+
+        // Cargar el embedding si aún no está en RAM
+        if (!embFullLoaded_ || embFull_.empty()) {
+            std::cout << "[Engine] ⬇️  Cargando token_embd.weight para tying...\n";
+            FSSLayer embLayer;
+            auto tEmb0 = std::chrono::high_resolution_clock::now();
+            if (!fss_.queryLayerRaw(model_.modelId, -1, embLayer)) {
+                std::cerr << "[Engine] ❌ No se pudo cargar embedding para tying\n";
+                return false;
+            }
+            auto tEmb1 = std::chrono::high_resolution_clock::now();
+            double embMs = std::chrono::duration<double, std::milli>(tEmb1 - tEmb0).count();
+
+            for (const auto& t : embLayer.tensors) {
+                if (t.name == "token_embd.weight") {
+                    size_t numElems = 1;
+                    for (int dim : t.shape) numElems *= dim;
+                    embFull_ = Dequantizer::dequantize(t.data, t.dtype, numElems);
+                    embFullLoaded_ = true;
+                    std::cout << "[Engine] ✅ Embedding cargado (" << embMs << " ms, "
+                              << (embFull_.size() * 4 / 1024 / 1024) << " MB)\n";
+                    break;
+                }
+            }
+        }
+
+        // En vez de transponer (que duplica 1.7 GB de RAM), usamos
+        // embFull_ directamente con acceso por columna en projectToVocab.
+        // lmHead_ queda como un flag: si está vacío, projectToVocab usa embFull_.
+        std::cout << "[Engine] Weight tying: projectToVocab usara embFull_ directamente\n";
+
+        if (cfg_.verbose) {
+            std::cout << "[Engine] LM Head via tying: " << embFull_.size() << " floats\n";
+        }
+    }
+
+    lmHeadLoaded_ = true;
+
+    double normMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    double headMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] ✅ LM Head cargado:\n";
+        std::cout << "[Engine]    output_norm: " << outputNorm_.size() << " floats ("
+                  << normMs << " ms)\n";
+        std::cout << "[Engine]    lm_head:     " << lmHead_.size() << " floats ("
+                  << (lmHead_.size() * 4 / 1024 / 1024) << " MB, "
+                  << headMs << " ms)\n";
+    }
+
+    return true;
+}
+
+// ============================================================================
+// projectToVocab — aplica RMSNorm + proyección a vocab
+// ============================================================================
+void QNSSEngine::projectToVocab(const std::vector<float>& hidden,
+                                 std::vector<float>& logitsOut) {
+    int d = model_.dModel;
+    int vocab = model_.vocabSize;
+
+    logitsOut.assign(vocab, 0.0f);
+
+    if (!lmHeadLoaded_) {
+        // Fallback (no debería pasar): usar hidden como logits
+        for (int i = 0; i < vocab && i < (int)hidden.size(); i++) {
+            logitsOut[i] = hidden[i % hidden.size()];
+        }
+        return;
+    }
+
+    // 1. Aplicar output_norm (RMSNorm final)
+    std::vector<float> normed(d);
+    rmsnorm(normed.data(), hidden.data(), outputNorm_.data(), d, model_.rmsEps);
+
+    // 2. Proyectar: logits[v] = dot(normed, columna_v del embedding)
+    // Como usamos weight tying (sin transponer), usamos embFull_ directamente.
+    // embFull_ tiene shape [d, vocab] -> logits[v] = sum_i normed[i] * embFull_[i * vocab + v]
+    const std::vector<float>* projMatrix = nullptr;
+    if (embFullLoaded_ && embFull_.size() == (size_t)d * (size_t)vocab) {
+        projMatrix = &embFull_;
+    } else if (lmHead_.size() >= (size_t)vocab * (size_t)d) {
+        projMatrix = &lmHead_;
+    }
+
+    if (projMatrix) {
+        const std::vector<float>& W = *projMatrix;
+        for (int v = 0; v < vocab; v++) {
+            float dot = 0.0f;
+            for (int i = 0; i < d; i++) {
+                dot += normed[i] * W[(size_t)i * vocab + v];
+            }
+            logitsOut[v] = dot;
+        }
+    } else {
+        // Fallback de emergencia (no deberia pasar)
+        for (int i = 0; i < vocab && i < (int)normed.size(); i++) {
+            logitsOut[i] = normed[i];
+        }
+    }
+}
+
+// ============================================================================
+// getLayer — carga una capa (cache o FSS)
+// ============================================================================
+CachedLayer* QNSSEngine::getLayer(int layerIndex) {
+    // 1. Check cache
+    static thread_local CachedLayer tmpLayer;
+    if (cache_->get(layerIndex, tmpLayer)) {
+        if (cfg_.verbose) {
+            std::cout << "[Engine] 📦 Layer " << layerIndex
+                      << " desde CACHE (" << cache_->usedMB() << " MB usados)\n";
+        }
+        return &tmpLayer;
+    }
+
+    // 2. Fetch del FSS (usando endpoint binario RAW)
+    FSSLayer remoteLayer;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    if (!fss_.queryLayerRaw(model_.modelId, layerIndex, remoteLayer)) {
+        std::cerr << "[Engine] ❌ Falló queryLayerRaw(" << layerIndex << ")\n";
+        return nullptr;
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double fetchMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    // 3. Dequantize cada tensor
+    CachedLayer newLayer;
+    newLayer.layerIndex = layerIndex;
+    for (const auto& t : remoteLayer.tensors) {
+        size_t numElements = 1;
+        for (int d : t.shape) numElements *= d;
+
+        auto floats = Dequantizer::dequantize(t.data, t.dtype, numElements);
+        newLayer.tensors[t.name] = std::move(floats);
+    }
+
+    auto t2 = std::chrono::high_resolution_clock::now();
+    double dequantMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] 📦 Layer " << layerIndex
+                  << " FETCH (" << fetchMs << " ms) + DEQUANT ("
+                  << dequantMs << " ms)\n";
+    }
+
+    // 4. Guardar en cache
+    cache_->put(layerIndex, std::move(newLayer));
+
+    // 5. Retornar desde cache
+    if (cache_->get(layerIndex, tmpLayer)) {
+        return &tmpLayer;
+    }
+    return nullptr;
+}
+
+// ============================================================================
+// applyLinear — Y = W · X
+// ============================================================================
+void QNSSEngine::applyLinear(const std::vector<float>& weights,
+                              const float* input, float* output,
+                              int outDim, int inDim) {
+    matmul(weights.data(), input, output, outDim, inDim);
+}
+
+// ============================================================================
+// Tokenizer simplificado (byte-level, temporal)
+// ============================================================================
+std::vector<int> QNSSEngine::tokenize(const std::string& text) {
+    if (bpe_.isLoaded()) {
+        // Usar BPE real
+        auto tokens = bpe_.encode(text, /*addSpecial=*/true);
+        return tokens;
+    }
+
+    // Fallback (no debería ocurrir)
+    std::vector<int> tokens;
+    tokens.push_back(151643);
+    std::istringstream iss(text);
+    std::string word;
+    while (iss >> word) {
+        uint32_t h = 5381;
+        for (char c : word) h = ((h << 5) + h) + (unsigned char)c;
+        tokens.push_back(h % model_.vocabSize);
+    }
+    return tokens;
+}
+
+std::string QNSSEngine::detokenize(int tokenId) {
+    // Temporal: mostrar el ID del token
+    // Cuando tengamos BPE real, este se reemplaza por lookup en vocab
+    return "";
+}
+
+std::string QNSSEngine::detokenizeSequence(const std::vector<int>& ids) {
+    if (bpe_.isLoaded()) {
+        return bpe_.decode(ids, /*skipSpecial=*/true);
+    }
+    std::ostringstream oss;
+    for (int id : ids) {
+        oss << detokenize(id);
+    }
+    return oss.str();
+}
+
+
+// ============================================================================
+// transformerBlock — Un bloque completo (attention + FFN + residual)
+// ============================================================================
+void QNSSEngine::transformerBlock(
+    std::vector<float>& hidden,  // [seq_len, d_model]
+    int seq_len,
+    int blockIdx,
+    int startPos,
+    bool isPrefill,
+    InferenceAudit& audit
+) {
+    int d = model_.dModel;
+    int H = model_.nHeads;
+    int HKV = model_.nKvHeads;
+    int D = d / H;  // d_head
+
+    // 1. Cargar capa del FSS/cache
+    CachedLayer* layer = getLayer(blockIdx);
+    if (!layer) {
+        std::cerr << "[Engine] ❌ No se pudo cargar layer " << blockIdx << "\n";
+        return;
+    }
+
+    // Buscar tensores por nombre
+    auto findTensor = [&](const std::string& name) -> const std::vector<float>* {
+        auto it = layer->tensors.find(name);
+        return (it != layer->tensors.end()) ? &it->second : nullptr;
+    };
+
+    const auto* attnNorm = findTensor("blk." + std::to_string(blockIdx) + ".attn_norm.weight");
+    const auto* wQ = findTensor("blk." + std::to_string(blockIdx) + ".attn_q.weight");
+    const auto* wK = findTensor("blk." + std::to_string(blockIdx) + ".attn_k.weight");
+    const auto* wV = findTensor("blk." + std::to_string(blockIdx) + ".attn_v.weight");
+    const auto* wO = findTensor("blk." + std::to_string(blockIdx) + ".attn_output.weight");
+    const auto* ffnNorm = findTensor("blk." + std::to_string(blockIdx) + ".ffn_norm.weight");
+    const auto* wGate = findTensor("blk." + std::to_string(blockIdx) + ".ffn_gate.weight");
+    const auto* wUp = findTensor("blk." + std::to_string(blockIdx) + ".ffn_up.weight");
+    const auto* wDown = findTensor("blk." + std::to_string(blockIdx) + ".ffn_down.weight");
+
+    // ─── Qwen 2.5 TIENE bias en Q/K/V (Llama NO) ────────────────
+    const auto* bQ = findTensor("blk." + std::to_string(blockIdx) + ".attn_q.bias");
+    const auto* bK = findTensor("blk." + std::to_string(blockIdx) + ".attn_k.bias");
+    const auto* bV = findTensor("blk." + std::to_string(blockIdx) + ".attn_v.bias");
+
+    if (!attnNorm || !wQ || !wK || !wV || !wO || !ffnNorm || !wGate || !wUp || !wDown) {
+        std::cerr << "[Engine] ❌ Faltan tensores en layer " << blockIdx << "\n";
+        return;
+    }
+
+    // ─── Declarar bias de Q/K/V (Qwen 2.5 los tiene) ──────────────
+    std::vector<float> biasQ, biasK, biasV;
+    if (bQ) biasQ = *bQ;
+    if (bK) biasK = *bK;
+    if (bV) biasV = *bV;
+
+    // Verificar bias
+    if (blockIdx == 0) {
+        std::cout << "[Engine] 📋 Layer 0 bias Q/K/V: "
+                  << (bQ ? "✅" : "❌") << " "
+                  << (bK ? "✅" : "❌") << " "
+                  << (bV ? "✅" : "❌") << "\n";
+    }
+
+    // ─── 2. Pre-attention RMSNorm ────────────────────────────────
+    std::vector<float> normed(hidden.size());
+    for (int t = 0; t < seq_len; t++) {
+        const float* h = hidden.data() + (size_t)t * d;
+        float* n = normed.data() + (size_t)t * d;
+        rmsnorm(n, h, attnNorm->data(), d, model_.rmsEps);
+    }
+
+    // ─── 3. Q, K, V projections ──────────────────────────────────
+    // Q: [seq_len, H*D] = [seq_len, d]
+    // K, V: [seq_len, HKV*D]
+    std::vector<float> Q((size_t)seq_len * H * D);
+    std::vector<float> K((size_t)seq_len * HKV * D);
+    std::vector<float> V((size_t)seq_len * HKV * D);
+
+    // IMPORTANTE: los pesos en GGUF están en [in_dim, out_dim].
+    // Usamos matmul_transposed(W, x, y, in, out) → y[o] = sum_i W[i][o] * x[i]
+    for (int t = 0; t < seq_len; t++) {
+        const float* n = normed.data() + (size_t)t * d;
+        float* q_t = Q.data() + (size_t)t * H * D;
+        float* k_t = K.data() + (size_t)t * HKV * D;
+        float* v_t = V.data() + (size_t)t * HKV * D;
+
+        // Q = n · W_q (in=d, out=H*D)
+        matmul_transposed(wQ->data(), n, q_t, d, H * D);
+        // K = n · W_k (in=d, out=HKV*D)
+        matmul_transposed(wK->data(), n, k_t, d, HKV * D);
+        // V = n · W_v (in=d, out=HKV*D)
+        matmul_transposed(wV->data(), n, v_t, d, HKV * D);
+
+        // ─── Aplicar bias de Qwen 2.5 (CRÍTICO) ────────────────
+        if (!biasQ.empty()) for (int i = 0; i < H * D; i++) q_t[i] += biasQ[i];
+        if (!biasK.empty()) for (int i = 0; i < HKV * D; i++) k_t[i] += biasK[i];
+        if (!biasV.empty()) for (int i = 0; i < HKV * D; i++) v_t[i] += biasV[i];
+    }
+
+    // ─── 4. Attention ────────────────────────────────────────────
+    std::vector<float> attnOut((size_t)seq_len * H * D);
+
+    if (isPrefill) {
+        attention_->forwardBatch(
+            Q.data(), K.data(), V.data(),
+            seq_len, startPos,
+            *kvCache_, blockIdx,
+            attnOut.data()
+        );
+    } else {
+        attention_->forward(
+            Q.data(), K.data(), V.data(),
+            *kvCache_, blockIdx, startPos,
+            attnOut.data()
+        );
+    }
+
+    // ─── 5. Output projection + residual ─────────────────────────
+    // attn_output.weight tiene shape [out=d, in=H*D]  → NO transponer
+    for (int t = 0; t < seq_len; t++) {
+        std::vector<float> proj(d);
+        matmul(wO->data(), attnOut.data() + (size_t)t * H * D, proj.data(), d, H * D);
+        float* h = hidden.data() + (size_t)t * d;
+        for (int i = 0; i < d; i++) h[i] += proj[i];
+    }
+
+    // ─── 6. Pre-FFN RMSNorm ──────────────────────────────────────
+    for (int t = 0; t < seq_len; t++) {
+        const float* h = hidden.data() + (size_t)t * d;
+        float* n = normed.data() + (size_t)t * d;
+        rmsnorm(n, h, ffnNorm->data(), d, model_.rmsEps);
+    }
+
+    // ─── 7. SwiGLU FFN ───────────────────────────────────────────
+    int dFF = model_.dFF;
+    for (int t = 0; t < seq_len; t++) {
+        const float* n = normed.data() + (size_t)t * d;
+
+        // gate = n · W_gate (in=d, out=dFF)
+        std::vector<float> gate(dFF);
+        matmul_transposed(wGate->data(), n, gate.data(), d, dFF);
+
+        // up = n · W_up (in=d, out=dFF)
+        std::vector<float> up(dFF);
+        matmul_transposed(wUp->data(), n, up.data(), d, dFF);
+
+        // silu(gate) * up
+        for (int i = 0; i < dFF; i++) {
+            gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+        }
+
+        // down = W_down · gate (W_down shape [out=d, in=dFF]) → NO transponer
+        std::vector<float> down(d);
+        matmul(wDown->data(), gate.data(), down.data(), d, dFF);
+
+        // residual
+        float* h = hidden.data() + (size_t)t * d;
+        for (int i = 0; i < d; i++) h[i] += down[i];
+    }
+}
+
+
+// ============================================================================
+// prefill — procesa la secuencia completa del prompt
+// ============================================================================
+void QNSSEngine::prefill(
+    const std::vector<int>& tokens,
+    std::vector<float>& lastHidden,
+    InferenceAudit& audit
+) {
+    int seqLen = tokens.size();
+    int d = model_.dModel;
+    int vocab = model_.vocabSize;
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] 🔄 Prefill de " << seqLen << " tokens\n";
+    }
+
+    // ─── 1. Embedding lookup ─────────────────────────────────────
+    // El embedding completo pesa ~1.8 GB en F32 → NO cabe en el LRU cache.
+    // Lo cargamos directamente en embFull_ (una sola vez).
+    // IMPORTANTE: verificar que embFull_ tenga el tamaño correcto,
+    // no solo que embFullLoaded_ sea true.
+    size_t expectedEmbSize = (size_t)d * (size_t)vocab;
+    if (!embFullLoaded_ || embFull_.size() != expectedEmbSize) {
+        if (cfg_.verbose) std::cout << "[Engine] ⬇️  Cargando embedding completo...\n";
+        FSSLayer embRemote;
+        if (!fss_.queryLayerRaw(model_.modelId, -1, embRemote)) {
+            std::cerr << "[Engine] ❌ No se pudo cargar embedding (layer -1)\n";
+            return;
+        }
+        for (const auto& t : embRemote.tensors) {
+            if (t.name == "token_embd.weight") {
+                size_t numElems = 1;
+                for (int d : t.shape) numElems *= d;
+                embFull_ = Dequantizer::dequantize(t.data, t.dtype, numElems);
+                embFullLoaded_ = true;
+                if (cfg_.verbose) {
+                    std::cout << "[Engine] ✅ Embedding en RAM: "
+                              << (embFull_.size() * 4 / 1024 / 1024) << " MB\n";
+                }
+                break;
+            }
+        }
+    }
+
+    if (!embFullLoaded_ || embFull_.empty()) {
+        std::cerr << "[Engine] ❌ Embedding no disponible\n";
+        return;
+    }
+    const std::vector<float>& embWeights = embFull_;
+
+    // hidden = [seqLen, d]
+    std::vector<float> hidden((size_t)seqLen * d, 0.0f);
+
+    for (int t = 0; t < seqLen; t++) {
+        int tok = tokens[t] % vocab;
+        // En Qwen el embedding está en [d, vocab], entonces el token t
+        // ocupa los floats [tok*d .. (tok+1)*d)
+        size_t offset = (size_t)tok * d;
+        if (offset + d <= embWeights.size()) {
+            std::memcpy(hidden.data() + (size_t)t * d,
+                        embWeights.data() + offset,
+                        d * sizeof(float));
+        }
+    }
+
+    // ─── 2. Loop de bloques transformer ──────────────────────────
+    for (int blk = 0; blk < model_.nLayers; blk++) {
+        if (cfg_.verbose) {
+            std::cout << "[Engine] 🧱 Block " << blk << "/"
+                      << model_.nLayers << "\n";
+        }
+
+        transformerBlock(hidden, seqLen, blk, 0, /*isPrefill=*/true, audit);
+
+        // Avanzar KV cache (solo en el primer bloque, para todos los bloques)
+        if (blk == 0) {
+            kvCache_->advance(seqLen);
+        }
+    }
+
+    // ─── 3. Final RMSNorm (output_norm.weight) ───────────────────
+    // output_norm está en la capa del último bloque (o capa 24)
+    // Como cargamos capas por índice, puede estar en layer 24 o similar.
+    // Por ahora: skip si no lo encontramos.
+
+    // ─── 4. Guardar último hidden para decode ────────────────────
+    lastHidden.resize(d);
+    std::memcpy(lastHidden.data(),
+                hidden.data() + (size_t)(seqLen - 1) * d,
+                d * sizeof(float));
+}
+
+// ============================================================================
+// decodeOne — genera un token usando KV cache
+// ============================================================================
+int QNSSEngine::decodeOne(
+    int lastToken,
+    std::vector<float>& lastHidden,
+    InferenceAudit& audit
+) {
+    int d = model_.dModel;
+    int vocab = model_.vocabSize;
+
+    // ─── 1. Embedding lookup del último token (usa embFull_ en RAM) ──
+    // IMPORTANTE: embFull_ tiene shape [d, vocab] -> el embedding del token
+    // esta en la COLUMNA, no en la fila.
+    std::vector<float> hidden(d, 0.0f);
+    int tok = lastToken % vocab;
+
+    if (embFullLoaded_ && (size_t)tok < (size_t)vocab) {
+        for (int i = 0; i < d; i++) {
+            hidden[i] = embFull_[(size_t)i * vocab + tok];
+        }
+    } else {
+        std::cerr << "[Engine] Embedding no disponible para token " << lastToken << "\n";
+    }
+
+    // ─── 2. Loop de bloques (con KV cache) ──────────────────────
+    int pos = kvCache_->length();
+    for (int blk = 0; blk < model_.nLayers; blk++) {
+        transformerBlock(hidden, 1, blk, pos, /*isPrefill=*/false, audit);
+    }
+    kvCache_->advance(1);
+
+    // ─── 3. Guardar hidden para proyección final ────────────────
+    lastHidden = hidden;
+
+    return 0;  // OK
+}
+
+// ============================================================================
+// sampleToken — sampling con temperature + top-p + top-k
+// ============================================================================
+int QNSSEngine::sampleToken(
+    const std::vector<float>& logits,
+    float temp, float topP, int topK
+) {
+    int n = logits.size();
+    if (n == 0) return 0;
+
+    // 1. Aplicar temperatura
+    std::vector<float> probs(n);
+    float maxLogit = *std::max_element(logits.begin(), logits.end());
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) {
+        probs[i] = std::exp((logits[i] - maxLogit) / std::max(temp, 1e-6f));
+        sum += probs[i];
+    }
+    for (int i = 0; i < n; i++) probs[i] /= sum;
+
+    // 2. Top-K
+    std::vector<int> idx(n);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+        return probs[a] > probs[b];
+    });
+    if (topK > 0 && topK < n) idx.resize(topK);
+
+    // 3. Top-P (nucleus sampling)
+    float cum = 0.0f;
+    std::vector<int> kept;
+    for (int i : idx) {
+        cum += probs[i];
+        kept.push_back(i);
+        if (cum >= topP) break;
+    }
+
+    // 4. Renormalizar
+    float renorm = 0.0f;
+    for (int i : kept) renorm += probs[i];
+    for (int i : kept) probs[i] /= renorm;
+
+    // 5. Samplear
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    float r = dist(gen);
+    float acc = 0.0f;
+    for (int i : kept) {
+        acc += probs[i];
+        if (r <= acc) return i;
+    }
+    return kept.back();
+}
+
+// ============================================================================
+// infer — entry point principal
+// ============================================================================
+std::string QNSSEngine::infer(const std::string& prompt, InferenceAudit& audit) {
+    if (!loaded_) {
+        return "[Engine] ❌ Modelo no cargado";
+    }
+
+    auto tStart = std::chrono::high_resolution_clock::now();
+
+    // ─── 1. Tokenizar prompt ─────────────────────────────────────
+    std::vector<int> promptTokens = tokenize(prompt);
+    audit.promptTokens = promptTokens.size();
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] 📝 Prompt tokenizado: "
+                  << promptTokens.size() << " tokens\n";
+    }
+
+    // ─── 2. Reset KV cache ───────────────────────────────────────
+    kvCache_->reset();
+
+    // ─── 3. PREFILL ──────────────────────────────────────────────
+    std::vector<float> hidden;
+    auto tPrefillStart = std::chrono::high_resolution_clock::now();
+
+    prefill(promptTokens, hidden, audit);
+
+    auto tPrefillEnd = std::chrono::high_resolution_clock::now();
+    audit.prefillMs = std::chrono::duration<double, std::milli>(
+        tPrefillEnd - tPrefillStart).count();
+
+    if (cfg_.verbose) {
+        std::cout << "[Engine] ✅ Prefill completado en "
+                  << audit.prefillMs << " ms\n";
+    }
+
+    // ─── 4. DECODE: generar tokens ───────────────────────────────
+    std::vector<int> generated;
+    int lastToken = promptTokens.back();
+
+    auto tDecodeStart = std::chrono::high_resolution_clock::now();
+
+    // El último hidden del prefill tiene la representación del último token
+    std::vector<float> currentHidden = hidden;
+
+    for (int step = 0; step < cfg_.maxTokens; step++) {
+        if (!kvCache_->hasRoom()) break;
+
+        // Proyectar a vocab usando el LM head REAL
+        std::vector<float> logits;
+        projectToVocab(currentHidden, logits);
+
+        // Samplear siguiente token
+        int nextToken = sampleToken(logits, cfg_.temperature, cfg_.topP, cfg_.topK);
+        generated.push_back(nextToken);
+
+        if (cfg_.verbose && step % 5 == 0) {
+            std::cout << "[Engine] 🎲 Token " << (step + 1) << "/"
+                      << cfg_.maxTokens << " → " << nextToken << "\n";
+        }
+
+        // ─── 5. Decode siguiente token ────────────────────────────
+        if (decodeOne(nextToken, currentHidden, audit) < 0) {
+            break;
+        }
+
+        lastToken = nextToken;
+    }
+
+    auto tDecodeEnd = std::chrono::high_resolution_clock::now();
+    audit.decodeMs = std::chrono::duration<double, std::milli>(
+        tDecodeEnd - tDecodeStart).count();
+
+    // ─── 6. Detokenizar ──────────────────────────────────────────
+    std::string output = detokenizeSequence(generated);
+
+    // ─── 7. Auditoría final ──────────────────────────────────────
+    auto tEnd = std::chrono::high_resolution_clock::now();
+    audit.totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+    audit.generatedTokens = generated.size();
+    audit.generatedTokenIds = generated;
+    audit.ramUsedMB = cache_->usedMB();
+    audit.kvCacheLen = kvCache_->length();
+    audit.cacheHits = cache_->hits();
+    audit.cacheMisses = cache_->misses();
+    audit.evictions = cache_->evictions();
+
+    if (audit.decodeMs > 0 && audit.generatedTokens > 0) {
+        audit.tokensPerSec = (audit.generatedTokens * 1000.0) / audit.decodeMs;
+    }
+
+    if (cfg_.verbose) {
+        std::cout << "\n[Engine] ✅ Inferencia completada:\n";
+        std::cout << "[Engine]    Prefill:  " << audit.prefillMs << " ms\n";
+        std::cout << "[Engine]    Decode:   " << audit.decodeMs << " ms\n";
+        std::cout << "[Engine]    Total:    " << audit.totalMs << " ms\n";
+        std::cout << "[Engine]    Tokens:   " << audit.generatedTokens << "\n";
+        std::cout << "[Engine]    t/s:      " << audit.tokensPerSec << "\n";
+        std::cout << "[Engine]    RAM:      " << audit.ramUsedMB << " MB\n";
+        std::cout << "[Engine]    KV len:   " << audit.kvCacheLen << "\n";
+        std::cout << "[Engine]    Cache:    " << audit.cacheHits << " hits / "
+                  << audit.cacheMisses << " misses ("
+                  << audit.evictions << " evictions)\n";
+    }
+
+    return output;
+}
+
+} // namespace qnss

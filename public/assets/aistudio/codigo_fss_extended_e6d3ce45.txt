@@ -1,0 +1,296 @@
+// QNSS FSS — Endpoints extendidos (grafo cognitivo + hilos)
+import express from 'express';
+import crypto from 'crypto';
+import { db } from './db.js';
+import { store } from './store.js';
+import { KnowledgeEngine } from './knowledgeEngine.js';
+import { ContextSynthesizer } from './contextSynthesizer.js';
+
+import path from 'path';
+import os from 'os';
+
+import fs from 'fs';
+
+export const routerExtended = express.Router();
+
+const knowledge = new KnowledgeEngine();
+const synthesizer = new ContextSynthesizer();
+
+// Middleware de auth (compartido)
+function requireKey(req, res, next) {
+  const key = req.header('X-FSS-Key') || req.query.key;
+  if (!key) return res.status(401).json({ error: 'X-FSS-Key requerida' });
+  const client = store.getClientByKey(key);
+  if (!client) return res.status(401).json({ error: 'API key inválida' });
+  store.touchClient(key);
+  req.client = client;
+  next();
+}
+
+// ─── Búsqueda masiva bajo demanda ───────────────────
+routerExtended.post('/search', requireKey, async (req, res) => {
+  try {
+    const { query, gradeName = 'Base_Cognitiva', topK = 5 } = req.body;
+    if (!query) return res.status(400).json({ error: 'query requerido' });
+
+    const nodes = await knowledge.massiveSearch(query, gradeName, topK);
+    res.json({ ok: true, nodes, count: nodes.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Inyección de contexto completo ─────────────────
+routerExtended.post('/context/build', requireKey, async (req, res) => {
+  try {
+    const { query, gradeName, threadId, topK = 5 } = req.body;
+    if (!query) return res.status(400).json({ error: 'query requerido' });
+
+    const result = await synthesizer.buildPrompt({
+      query, gradeName, threadId, topK,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Grafo de conocimiento ──────────────────────────
+routerExtended.get('/knowledge', requireKey, (req, res) => {
+  const { gradeName, limit = 50, offset = 0 } = req.query;
+  let sql = `SELECT * FROM knowledge_nodes`;
+  const params = [];
+  if (gradeName) { sql += ` WHERE grade_name = ?`; params.push(gradeName); }
+  sql += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+  params.push(parseInt(limit), parseInt(offset));
+  const nodes = db.prepare(sql).all(...params);
+  res.json({ ok: true, nodes, count: nodes.length });
+});
+
+routerExtended.get('/knowledge/stats', requireKey, (req, res) => {
+  const stats = {
+    total_nodes: db.prepare(`SELECT COUNT(*) as c FROM knowledge_nodes`).get().c,
+    total_grade: db.prepare(`SELECT COUNT(DISTINCT grade_name) as c FROM knowledge_nodes`).get().c,
+    total_cache: db.prepare(`SELECT COUNT(*) as c FROM search_cache`).get().c,
+    total_threads: db.prepare(`SELECT COUNT(*) as c FROM chat_threads`).get().c,
+    total_messages: db.prepare(`SELECT COUNT(*) as c FROM chat_messages`).get().c,
+  };
+  res.json({ ok: true, ...stats });
+});
+
+// ─── Hilos de conversación ──────────────────────────
+routerExtended.post('/threads', requireKey, (req, res) => {
+  const { userId = 'anonymous' } = req.body;
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  db.prepare(`INSERT INTO chat_threads (id, user_id, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+    .run(id, userId, now, now);
+  res.json({ ok: true, threadId: id });
+});
+
+routerExtended.get('/threads', requireKey, (req, res) => {
+  const threads = db.prepare(`SELECT * FROM chat_threads ORDER BY updated_at DESC LIMIT 50`).all();
+  res.json({ ok: true, threads });
+});
+
+routerExtended.post('/threads/:id/messages', requireKey, (req, res) => {
+  const { role, content, metadata } = req.body;
+  if (!role || !content) return res.status(400).json({ error: 'role y content requeridos' });
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  db.prepare(`INSERT INTO chat_messages (id, thread_id, role, content, metadata, created_at)
+              VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(id, req.params.id, role, content, metadata ? JSON.stringify(metadata) : null, now);
+  db.prepare(`UPDATE chat_threads SET updated_at = ? WHERE id = ?`).run(now, req.params.id);
+  res.json({ ok: true, messageId: id });
+});
+
+routerExtended.get('/threads/:id/messages', requireKey, (req, res) => {
+  const messages = db.prepare(
+    `SELECT * FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC`
+  ).all(req.params.id);
+  res.json({ ok: true, messages, count: messages.length });
+});
+// ─── Modelos: Scanner + Fragmenter + Reconstructor ───
+// Estos endpoints son consumidos por el motor C++
+
+import { scanForModels } from './scanner.js';
+import { fragmentModel, listFragmentedModels } from './fragmenter.js';
+import { reconstructModel, serveLayer, freeReconstructed, listReconstructed } from './reconstructor.js';
+
+// POST /api/fss/models/scan — escanea modelos locales
+routerExtended.post('/models/scan', requireKey, async (req, res) => {
+  try {
+    const models = await scanForModels();
+    res.json({ ok: true, count: models.length, models });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/fss/models/fragment — fragmenta un modelo
+routerExtended.post('/models/fragment', requireKey, async (req, res) => {
+  try {
+    const { path, name, deleteOriginal = false } = req.body;
+    if (!path) return res.status(400).json({ error: 'path requerido' });
+
+    const manifest = await fragmentModel(path, name, { deleteOriginal });
+    res.json({ ok: true, manifest });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/fss/models/fragmented — lista modelos fragmentados
+routerExtended.get('/models/fragmented', requireKey, (req, res) => {
+  try {
+    const models = listFragmentedModels();
+    res.json({ ok: true, count: models.length, models });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/fss/models/:id/reconstruct — ensambla en disco
+routerExtended.post('/models/:id/reconstruct', requireKey, async (req, res) => {
+  try {
+    const result = await reconstructModel(req.params.id);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/fss/models/:id/layer/:index — sirve una capa específica
+// IMPORTANTE: este es el endpoint principal que consume el motor C++
+routerExtended.get('/models/:id/layer/:index', requireKey, async (req, res) => {
+  try {
+    const layerIndex = parseInt(req.params.index);
+    const layer = await serveLayer(req.params.id, layerIndex);
+
+    // Formato de respuesta: binario + headers con metadata
+    res.setHeader('X-Layer-Index', layer.layerIndex);
+    res.setHeader('X-Tensor-Count', layer.tensorCount);
+    res.setHeader('Content-Type', 'application/json');
+    res.json({
+      ok: true,
+      modelId: layer.modelId,
+      layerIndex: layer.layerIndex,
+      tensorCount: layer.tensorCount,
+      tensors: layer.tensors.map(t => ({
+        name: t.tensor_name,
+        shape: t.shape,
+        dtype: t.dtype,
+        size: t.size,
+        // base64 para transferencia por HTTP
+        data: t.data.toString('base64'),
+      })),
+    });
+  } catch (err) {
+    res.status(404).json({ error: err.message });
+  }
+});
+
+// DELETE /api/fss/models/:id/reconstructed — libera el reconstruido
+routerExtended.delete('/models/:id/reconstructed', requireKey, (req, res) => {
+  try {
+    const result = freeReconstructed(req.params.id);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/fss/reconstructed — lista modelos reconstruidos
+routerExtended.get('/reconstructed', requireKey, (req, res) => {
+  try {
+    const models = listReconstructed();
+    res.json({ ok: true, count: models.length, models });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Endpoint binario: sirve capa como bytes crudos ─────
+// IMPORTANTE: mucho más rápido que JSON+base64 (3-5x)
+// Response:
+//   - Content-Type: application/octet-stream
+//   - Headers con metadata compacta
+//   - Body: bytes concatenados de todos los tensores
+routerExtended.get('/models/:id/layer/:index/raw', requireKey, async (req, res) => {
+  try {
+    const layerIndex = parseInt(req.params.index);
+    const layer = await serveLayer(req.params.id, layerIndex);
+
+    // Construir metadata compacta
+    const meta = layer.tensors.map(t => ({
+      n: t.tensor_name,
+      s: t.shape,
+      d: t.dtype,
+      z: t.size,
+    }));
+
+    // Concatenar todos los bytes en un solo buffer
+    const totalSize = layer.tensors.reduce((sum, t) => sum + t.size, 0);
+    const body = Buffer.alloc(totalSize);
+    let offset = 0;
+    for (const t of layer.tensors) {
+      // Asegurar que t.data sea Buffer (puede venir como Uint8Array o string)
+      let chunk;
+      if (Buffer.isBuffer(t.data)) {
+        chunk = t.data;
+      } else if (t.data instanceof Uint8Array) {
+        chunk = Buffer.from(t.data);
+      } else if (typeof t.data === 'string') {
+        chunk = Buffer.from(t.data, 'base64');
+      } else {
+        console.error(`[RAW] Tensor ${t.tensor_name}: tipo de data desconocido`, typeof t.data);
+        continue;
+      }
+      
+      // Copiar solo si hay espacio
+      const copySize = Math.min(chunk.length, t.size);
+      chunk.copy(body, offset, 0, copySize);
+      offset += copySize;
+      
+      if (copySize !== t.size) {
+        console.error(`[RAW] Tensor ${t.tensor_name}: copiados ${copySize} de ${t.size} bytes`);
+      }
+    }
+
+    // Headers con metadata
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-Layer-Index', layer.layerIndex);
+    res.setHeader('X-Tensor-Count', layer.tensorCount);
+    res.setHeader('X-Tensor-Metadata', JSON.stringify(meta));
+    res.setHeader('Content-Length', totalSize);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.end(body);
+  } catch (err) {
+    res.status(404).json({ error: err.message });
+  }
+});
+
+// ─── Endpoint: sirve tokenizer.json del modelo ──────────
+routerExtended.get('/models/:id/tokenizer', requireKey, async (req, res) => {
+  try {
+    const modelId = req.params.id;
+    const tokenizerPath = path.join(
+      os.homedir(), '.qnss-fss', 'fragments', modelId, 'tokenizer.json'
+    );
+
+    if (!fs.existsSync(tokenizerPath)) {
+      return res.status(404).json({
+        error: 'tokenizer.json no encontrado para este modelo',
+        hint: `Ejecutar: node server/extractTokenizer.js <gguf-path> ${modelId}`,
+      });
+    }
+
+    const content = fs.readFileSync(tokenizerPath, 'utf8');
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(content);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});

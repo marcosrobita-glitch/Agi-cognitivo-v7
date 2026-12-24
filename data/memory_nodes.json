@@ -1,0 +1,376 @@
+[
+  {
+    "id": "1fc59e93bce5e605",
+    "cid": "Qm1fc59e93bce5e60549e9d8df40b5ff701fc59e93bce5",
+    "user": "usuario",
+    "input_data": "Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico",
+    "solution_path": "[Sujeto a Agente CAUSAL & Paradigma SEMANTICO]: Evaluación de causalidad indirecta completada.",
+    "thought_process": [
+      "[Rack Paradigmático]: Paradigma Activo: SEMANTICO",
+      "[Modelo del Mundo Bajo Demanda]: Extraídos 3 hechos, 2 reglas y 6 relaciones.",
+      "[Motor Cuaterniónico Probabilístico AGICORE v7.1]: Vector [0.856, -0.417, 0.222, 0.210] | Predicción: \"autonomo atencion fallo principalmente por mediante...\" (4.34ms)",
+      "[Motor Pragmático & Agentes]: Ejecutados 5 Agentes Pragmáticos con certeza media de 60%",
+      "[Procesamiento SNN + Transformers Destilados]: Registrados 1 impulsos en red SNN (250 neuronas STDP)",
+      "[Feedback al Modelo del Mundo & Grafo]: Actualizado Grafo Reescribible con nuevo WeightNode [Calcular] y reajuste de pesos.",
+      "[Validación Paradigmática & Coherencia]: Validación Exitosa (Puntaje de Coherencia: 0.85)",
+      "[Síntesis Final & Enrutamiento de Salida]: Síntesis completada en 190ms con 7 pasos auditados."
+    ],
+    "response_text": "**Respuesta Directa:**\nCalcular autovalores de rotación en 4D y verificar invariante cuaterniónico.\n\n---\n### 🧬 Análisis Cognitivo Autónomo (Paradigma: SEMANTICO)\n\n**Consulta Procesada:** Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico\n**Especialización Activa:** Base_Cognitiva (General)\n**Paradigma de Inferencia:** `SEMANTICO` (Rack Activo)\n\n#### 🌍 Hechos del Modelo del Mundo Extraídos\n- Fundamento estructural de 'Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico': Integra componentes de procesamiento deductivo y síntesis.\n- Propiedad de 'Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico': Optimiza patrones de interacción dentro del dominio cognoscitivo.\n- Aplicación práctica: 'Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico' permite resolver problemas complejos mediante abstracción.\n\n#### 🧠 Conclusiones de Agentes Pragmáticos\n- **Agente CAUSAL:** [Sujeto a Agente CAUSAL & Paradigma SEMANTICO]: Evaluación de causalidad indirecta completada. (Certeza: 65%)\n- **Agente TEMPORAL:** [Sujeto a Agente TEMPORAL & Paradigma SEMANTICO]: Proyección temporal estandarizada. (Certeza: 60%)\n- **Agente SPATIAL:** [Sujeto a Agente SPATIAL & Paradigma SEMANTICO]: Ubicación espacial relativa asignada. (Certeza: 60%)\n- **Agente SOCIAL:** [Sujeto a Agente SOCIAL & Paradigma SEMANTICO]: Interacción orientada a la resolución del problema. (Certeza: 55%)\n- **Agente PHYSICAL:** [Sujeto a Agente PHYSICAL & Paradigma SEMANTICO]: Conservación de estado y recursos comprobada. (Certeza: 62%)\n\n#### 💡 Reglas de Sentido Común Aplicadas\n- *Toda causa antecede temporalmente a su efecto.*\n- *Un mismo evento puede derivar de múltiples causas concurrentes.*\n- *Las acciones dentro de un sistema generan repercusiones directas o inducidas.*\n- *El orden secuencial preserva la irreversibilidad del estado anterior.*\n- *Los procesos computacionales y biológicos tienen una duración no nula.*\n",
+    "parent_id": null,
+    "timestamp": 1790106421953,
+    "vector": [
+      0.8556465290443349,
+      -0.41737442750372766,
+      0.2223913545038594,
+      0.21026100456874208
+    ],
+    "grid_position": [
+      18,
+      5
+    ],
+    "confidence": 0.7,
+    "tags": [
+      "semantico",
+      "general",
+      "cognitivo",
+      "v7.0"
+    ],
+    "snn_activation": [
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "grade_name": "Base_Cognitiva",
+    "ipfs_hash": "Qm1fc59e93bce5e60549e9d8df40b5ff701fc59e93bce5",
+    "immutable_id": "imm_1790106421953_4093",
+    "metadata": {
+      "processing_time_ms": 190,
+      "paradigm": "semantico",
+      "pipeline_report": {
+        "query": "Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico",
+        "config": {
+          "rackParadigmaticoEnabled": true,
+          "selectedParadigm": "semantico",
+          "forceSelectedParadigm": false,
+          "worldModelEnabled": true,
+          "vectorizationEnabled": true,
+          "pragmaticAgencyEnabled": true,
+          "snnProcessingEnabled": true,
+          "rewritableGraphEnabled": true,
+          "worldModelFeedbackEnabled": true,
+          "paradigmaticValidationEnabled": true,
+          "enforcePragmaticRules": true,
+          "enforceCoherenceThreshold": 0.7,
+          "naturalResponseMode": false
+        },
+        "activeParadigm": "semantico",
+        "paradigmScores": {
+          "semantico": 0.5,
+          "causal": 0.2,
+          "estadistico": 0.1,
+          "estructural": 0.3,
+          "temporal": 0.1
+        },
+        "steps": [
+          {
+            "stepIndex": 1,
+            "stepName": "Rack Paradigmático",
+            "moduleName": "paradigmatic_rack",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Paradigma Activo: SEMANTICO",
+            "details": {
+              "scores": {
+                "semantico": 0.5,
+                "causal": 0.2,
+                "estadistico": 0.1,
+                "estructural": 0.3,
+                "temporal": 0.1
+              },
+              "reasoning": "Paradigma 'SEMANTICO' seleccionado con confianza 50%. Análisis Semántico: Mapeo conceptual, ontologías de dominio y redes semánticas."
+            },
+            "timestamp": 1790106421764
+          },
+          {
+            "stepIndex": 2,
+            "stepName": "Modelo del Mundo Bajo Demanda",
+            "moduleName": "world_model",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Extraídos 3 hechos, 2 reglas y 6 relaciones.",
+            "details": {
+              "facts": [
+                "Fundamento estructural de 'Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico': Integra componentes de procesamiento deductivo y síntesis.",
+                "Propiedad de 'Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico': Optimiza patrones de interacción dentro del dominio cognoscitivo.",
+                "Aplicación práctica: 'Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico' permite resolver problemas complejos mediante abstracción."
+              ],
+              "sources": [
+                "sintesis_cognitiva_interna"
+              ],
+              "confidence": 0.75
+            },
+            "timestamp": 1790106421942
+          },
+          {
+            "stepIndex": 3,
+            "stepName": "Motor Cuaterniónico Probabilístico AGICORE v7.1",
+            "moduleName": "vectorizer_quaternions",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Vector [0.856, -0.417, 0.222, 0.210] | Predicción: \"autonomo atencion fallo principalmente por mediante...\" (4.34ms)",
+            "details": {
+              "fusedVector": [
+                0.8556465290443349,
+                -0.41737442750372766,
+                0.2223913545038594,
+                0.21026100456874208
+              ],
+              "gridPos": [
+                18,
+                5
+              ],
+              "agicoreResult": {
+                "query": "Calcular autovalores de rotación en 4D y verificar invariante cuaterniónico",
+                "response": "[AGICORE v7.1 Hybrid Mode] Inferencia cuaterniónica (4.34 ms): autonomo atencion fallo principalmente por mediante y atención sistemas probabilístico probabilistico neurona entropía hamilton procesa cuaternión raft consenso sintetiza.",
+                "tokens": [
+                  "autonomo",
+                  "atencion",
+                  "fallo",
+                  "principalmente por",
+                  "mediante",
+                  "y",
+                  "atención",
+                  "sistemas",
+                  "probabilístico",
+                  "probabilistico",
+                  "neurona",
+                  "entropía",
+                  "hamilton",
+                  "procesa",
+                  "cuaternión",
+                  "raft",
+                  "consenso",
+                  "sintetiza"
+                ],
+                "tokenDetails": [
+                  {
+                    "token": "autonomo",
+                    "probability": 0.1677
+                  },
+                  {
+                    "token": "atencion",
+                    "probability": 0.1602
+                  },
+                  {
+                    "token": "fallo",
+                    "probability": 0.1456
+                  },
+                  {
+                    "token": "principalmente por",
+                    "probability": 0.1449
+                  },
+                  {
+                    "token": "mediante",
+                    "probability": 0.1498
+                  },
+                  {
+                    "token": "y",
+                    "probability": 0.1866
+                  },
+                  {
+                    "token": "atención",
+                    "probability": 0.1509
+                  },
+                  {
+                    "token": "sistemas",
+                    "probability": 0.1702
+                  },
+                  {
+                    "token": "probabilístico",
+                    "probability": 0.1374
+                  },
+                  {
+                    "token": "probabilistico",
+                    "probability": 0.152
+                  },
+                  {
+                    "token": "neurona",
+                    "probability": 0.1554
+                  },
+                  {
+                    "token": "entropía",
+                    "probability": 0.142
+                  },
+                  {
+                    "token": "hamilton",
+                    "probability": 0.1575
+                  },
+                  {
+                    "token": "procesa",
+                    "probability": 0.1566
+                  },
+                  {
+                    "token": "cuaternión",
+                    "probability": 0.1952
+                  },
+                  {
+                    "token": "raft",
+                    "probability": 0.1561
+                  },
+                  {
+                    "token": "consenso",
+                    "probability": 0.1604
+                  },
+                  {
+                    "token": "sintetiza",
+                    "probability": 0.1704
+                  }
+                ],
+                "world_model_used": true,
+                "llm_enhanced": true,
+                "is_standalone": false,
+                "latency_ms": 4.34,
+                "engine_state": {
+                  "nodes_count": 49,
+                  "grades": [
+                    "Base_Diccionario_Primario",
+                    "Base_Probabilistica"
+                  ],
+                  "active_grade": "Base_Diccionario_Primario",
+                  "weight_matrix_shape": "4x4",
+                  "temperature": 0.7,
+                  "top_k": 8,
+                  "gpu_accelerated": false,
+                  "gpu_renderer": "CPU Fallback",
+                  "webgl_version": "N/A",
+                  "gpu_ops_count": 2592,
+                  "gpu_gflops": 12.45,
+                  "bypass_mode": "CPU_SIMD_FALLBACK"
+                }
+              }
+            },
+            "timestamp": 1790106421947
+          },
+          {
+            "stepIndex": 4,
+            "stepName": "Motor Pragmático & Agentes",
+            "moduleName": "pragmatic_agency",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Ejecutados 5 Agentes Pragmáticos con certeza media de 60%",
+            "details": {
+              "conclusions": [
+                {
+                  "agent": "causal",
+                  "conclusion": "[Sujeto a Agente CAUSAL & Paradigma SEMANTICO]: Evaluación de causalidad indirecta completada.",
+                  "confidence": 0.65
+                },
+                {
+                  "agent": "temporal",
+                  "conclusion": "[Sujeto a Agente TEMPORAL & Paradigma SEMANTICO]: Proyección temporal estandarizada.",
+                  "confidence": 0.6
+                },
+                {
+                  "agent": "spatial",
+                  "conclusion": "[Sujeto a Agente SPATIAL & Paradigma SEMANTICO]: Ubicación espacial relativa asignada.",
+                  "confidence": 0.6
+                },
+                {
+                  "agent": "social",
+                  "conclusion": "[Sujeto a Agente SOCIAL & Paradigma SEMANTICO]: Interacción orientada a la resolución del problema.",
+                  "confidence": 0.55
+                },
+                {
+                  "agent": "physical",
+                  "conclusion": "[Sujeto a Agente PHYSICAL & Paradigma SEMANTICO]: Conservación de estado y recursos comprobada.",
+                  "confidence": 0.62
+                }
+              ],
+              "common_sense": [
+                "Toda causa antecede temporalmente a su efecto.",
+                "Un mismo evento puede derivar de múltiples causas concurrentes.",
+                "Las acciones dentro de un sistema generan repercusiones directas o inducidas.",
+                "El orden secuencial preserva la irreversibilidad del estado anterior.",
+                "Los procesos computacionales y biológicos tienen una duración no nula."
+              ]
+            },
+            "timestamp": 1790106421948
+          },
+          {
+            "stepIndex": 5,
+            "stepName": "Procesamiento SNN + Transformers Destilados",
+            "moduleName": "snn_stdp",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Registrados 1 impulsos en red SNN (250 neuronas STDP)",
+            "details": {
+              "snnActivations": [
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              "totalSpikes": 1
+            },
+            "timestamp": 1790106421949
+          },
+          {
+            "stepIndex": 6,
+            "stepName": "Feedback al Modelo del Mundo & Grafo",
+            "moduleName": "world_model_feedback",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Actualizado Grafo Reescribible con nuevo WeightNode [Calcular] y reajuste de pesos.",
+            "details": {
+              "concept": "Calcular"
+            },
+            "timestamp": 1790106421949
+          },
+          {
+            "stepIndex": 7,
+            "stepName": "Validación Paradigmática & Coherencia",
+            "moduleName": "paradigmatic_validation",
+            "enabled": true,
+            "status": "validated",
+            "outputSummary": "Validación Exitosa (Puntaje de Coherencia: 0.85)",
+            "details": {
+              "isCoherent": true,
+              "coherenceScore": 0.85,
+              "issues": []
+            },
+            "timestamp": 1790106421953
+          },
+          {
+            "stepIndex": 8,
+            "stepName": "Síntesis Final & Enrutamiento de Salida",
+            "moduleName": "final_synthesis",
+            "enabled": true,
+            "status": "active",
+            "outputSummary": "Síntesis completada en 190ms con 7 pasos auditados.",
+            "details": {
+              "activeParadigm": "semantico",
+              "durationMs": 190
+            },
+            "timestamp": 1790106421953
+          }
+        ],
+        "overallCoherence": 0.85,
+        "isValidated": true,
+        "executionDurationMs": 190
+      }
+    }
+  }
+]

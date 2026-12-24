@@ -1,0 +1,169 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private profile document for each signed-in Google user session.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "owner"]
+        },
+        "interactionCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "role", "lastActiveAt"]
+    },
+    "UserConfig": {
+      "title": "User Configuration",
+      "description": "Stores per-user settings and reasoning injection prompts.",
+      "type": "object",
+      "properties": {
+        "reasoningPrompt": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Global system prompt for LLM context injection."
+        },
+        "temperature": {
+          "type": "number",
+          "description": "LLM temperature setting."
+        },
+        "topK": {
+          "type": "number",
+          "description": "LLM topK setting."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["reasoningPrompt"]
+    },
+    "UserInteraction": {
+      "title": "Recent User Interaction",
+      "description": "Compact recent activity entry isolated to each Google user session.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tab": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "responseSnippet": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "tab", "query", "timestamp"]
+    },
+    "Message": {
+      "title": "Conversation Message",
+      "description": "A single message in a user's conversation thread.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant", "system"]
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 100000
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["role", "content", "timestamp"]
+    },
+    "Conversation": {
+      "title": "User Conversation",
+      "description": "A private thread of messages scoped to an individual Google user.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/info": {
+      "schema": "UserProfile",
+      "description": "Private user session profile and PII isolated to the authenticated Google user."
+    },
+    "/users/{userId}/configs/main": {
+      "schema": "UserConfig",
+      "description": "Per-user configuration strictly restricted to the owning Google user."
+    },
+    "/users/{userId}/interactions/{interactionId}": {
+      "schema": "UserInteraction",
+      "description": "Recent interaction log strictly isolated to each individual Google user session."
+    },
+    "/users/{userId}/conversations/{convId}": {
+      "schema": "Conversation",
+      "description": "Conversation metadata strictly restricted to the owning Google user."
+    },
+    "/users/{userId}/conversations/{convId}/messages/{messageId}": {
+      "schema": "Message",
+      "description": "Individual messages strictly restricted to the owning Google user."
+    }
+  }
+}

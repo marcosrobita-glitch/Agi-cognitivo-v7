@@ -1,0 +1,52 @@
+{
+  "Base_Cognitiva": {
+    "name": "Base_Cognitiva",
+    "domain": "General",
+    "subdomain": "Razonamiento General",
+    "description": "Conocimiento multidisciplinario base, lógica formal y resolución general de problemas.",
+    "expertise_level": 0.85,
+    "system_prompt": "Módulo Base Cognitive AGI v6.1. Procesa razonamiento deductivo sin dependencia de servicios externos.",
+    "timestamp": 1790106418399,
+    "version": 1
+  },
+  "Ingeniería_Código": {
+    "name": "Ingeniería_Código",
+    "domain": "Ciencias de la Computación",
+    "subdomain": "Desarrollo de Software & Arquitectura",
+    "description": "Especialización en programación, algoritmos, depuración, refactorización y arquitectura de software.",
+    "expertise_level": 0.95,
+    "system_prompt": "Módulo de Ingeniería de Software de Cognitive AGI. Soluciona problemas de código y algoritmos.",
+    "timestamp": 1790106418399,
+    "version": 1
+  },
+  "Análisis_Lógico": {
+    "name": "Análisis_Lógico",
+    "domain": "Matemáticas y Filosofía",
+    "subdomain": "Lógica Formal y Deducción",
+    "description": "Especialización en razonamiento matemático, demostraciones, análisis formal y deducción.",
+    "expertise_level": 0.92,
+    "system_prompt": "Módulo de Análisis Lógico Formal de Cognitive AGI.",
+    "timestamp": 1790106418399,
+    "version": 1
+  },
+  "Diagnóstico_Médico": {
+    "name": "Diagnóstico_Médico",
+    "domain": "Medicina y Biomedicina",
+    "subdomain": "Triage y Análisis Clínico",
+    "description": "Especialización en fisiología, patología, razonamiento diagnóstico y síntesis científica.",
+    "expertise_level": 0.88,
+    "system_prompt": "Módulo de Diagnóstico y Análisis Biomédico de Cognitive AGI.",
+    "timestamp": 1790106418399,
+    "version": 1
+  },
+  "Optimización_Sistemas": {
+    "name": "Optimización_Sistemas",
+    "domain": "Ingeniería de Sistemas",
+    "subdomain": "Rendimiento y Algoritmos Avanzados",
+    "description": "Especialización en reducción de complejidad computacional, estructuras de datos y alta disponibilidad.",
+    "expertise_level": 0.9,
+    "system_prompt": "Módulo de Optimización de Sistemas de Cognitive AGI.",
+    "timestamp": 1790106418399,
+    "version": 1
+  }
+}

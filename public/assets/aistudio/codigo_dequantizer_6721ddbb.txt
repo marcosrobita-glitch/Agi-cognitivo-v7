@@ -1,0 +1,318 @@
+// ============================================================================
+// QNSS Engine — Dequantizer implementation
+// ============================================================================
+#include "dequantizer.hpp"
+#include <iostream>
+
+namespace qnss {
+
+// ============================================================================
+// F16 → F32 (IEEE 754 half-precision)
+// ============================================================================
+float Dequantizer::f16ToF32(uint16_t h) {
+    uint32_t sign = (h & 0x8000) << 16;
+    uint32_t exp  = (h & 0x7C00) >> 10;
+    uint32_t mant = (h & 0x03FF);
+    uint32_t f;
+
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            // Denormal
+            exp = 127 - 15 + 1;
+            while (!(mant & 0x400)) { mant <<= 1; exp--; }
+            mant &= 0x3FF;
+            f = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        // Inf / NaN
+        f = sign | 0x7F800000 | (mant << 13);
+    } else {
+        f = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+
+    float r;
+    std::memcpy(&r, &f, 4);
+    return r;
+}
+
+// ============================================================================
+// Router principal
+// ============================================================================
+std::vector<float> Dequantizer::dequantize(const std::vector<uint8_t>& raw,
+                                            const std::string& dtype,
+                                            size_t numElements) {
+    if (dtype == "F32")  return dequantizeF32(raw, numElements);
+    if (dtype == "F16")  return dequantizeF16(raw, numElements);
+    if (dtype == "Q4_0") return dequantizeQ4_0(raw, numElements);
+    if (dtype == "Q5_0") return dequantizeQ5_0(raw, numElements);
+    if (dtype == "Q6_K") return dequantizeQ6_K(raw, numElements);
+    if (dtype == "Q8_0") return dequantizeQ8_0(raw, numElements);
+    if (dtype == "Q4_K") return dequantizeQ4_K(raw, numElements);
+
+    std::cerr << "[Dequantizer] ⚠️  dtype no soportado: " << dtype << "\n";
+    return std::vector<float>(numElements, 0.0f);
+}
+
+// ============================================================================
+// F32 (sin conversión)
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeF32(const std::vector<uint8_t>& raw, size_t n) {
+    std::vector<float> out(n);
+    size_t bytesToCopy = std::min(raw.size(), n * 4);
+    std::memcpy(out.data(), raw.data(), bytesToCopy);
+    return out;
+}
+
+// ============================================================================
+// F16 (16 bits por valor)
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeF16(const std::vector<uint8_t>& raw, size_t n) {
+    std::vector<float> out(n);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
+    size_t count = std::min(n, raw.size() / 2);
+    for (size_t i = 0; i < count; i++) {
+        out[i] = f16ToF32(src[i]);
+    }
+    return out;
+}
+
+// ============================================================================
+// Q8_0 — Bloques de 32 valores
+// Estructura por bloque (34 bytes):
+//   [0..1]  float16 d (escala)
+//   [2..33] 32 × int8 cuantizados
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeQ8_0(const std::vector<uint8_t>& raw, size_t n) {
+    const size_t BLOCK_SIZE = 34;  // bytes por bloque
+    const size_t BLOCK_VALUES = 32; // valores por bloque
+
+    size_t nBlocks = n / BLOCK_VALUES;
+    std::vector<float> out(n, 0.0f);
+
+    for (size_t b = 0; b < nBlocks; b++) {
+        const uint8_t* block = raw.data() + b * BLOCK_SIZE;
+
+        // Escala d (float16)
+        uint16_t dRaw;
+        std::memcpy(&dRaw, block, 2);
+        float d = f16ToF32(dRaw);
+
+        // 32 valores int8
+        const int8_t* q = reinterpret_cast<const int8_t*>(block + 2);
+        for (size_t i = 0; i < BLOCK_VALUES; i++) {
+            out[b * BLOCK_VALUES + i] = d * (float)q[i];
+        }
+    }
+    return out;
+}
+
+
+// ============================================================================
+// Q4_0 — Bloques de 32 valores
+// Estructura por bloque (18 bytes):
+//   [0..1]  float16 d (escala)
+//   [2..17] 16 bytes → 32 valores de 4 bits (2 valores por byte)
+// Valor final: d * (nibble - 8)
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeQ4_0(const std::vector<uint8_t>& raw, size_t n) {
+    const size_t BLOCK_SIZE = 18;
+    const size_t BLOCK_VALUES = 32;
+
+    size_t nBlocks = n / BLOCK_VALUES;
+    std::vector<float> out(n, 0.0f);
+
+    for (size_t b = 0; b < nBlocks; b++) {
+        const uint8_t* block = raw.data() + b * BLOCK_SIZE;
+
+        uint16_t dRaw;
+        std::memcpy(&dRaw, block, 2);
+        float d = f16ToF32(dRaw);
+
+        const uint8_t* qs = block + 2;
+        for (size_t i = 0; i < 16; i++) {
+            uint8_t byte = qs[i];
+            int8_t lo = (byte & 0x0F) - 8;   // nibble bajo
+            int8_t hi = (byte >> 4) - 8;     // nibble alto
+            out[b * BLOCK_VALUES + i]          = d * (float)lo;
+            out[b * BLOCK_VALUES + i + 16]     = d * (float)hi;
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Q5_0 — Bloques de 32 valores
+// Estructura por bloque (22 bytes):
+//   [0..1]  float16 d (escala)
+//   [2..5]  uint32 qh (bits altos, 1 bit por valor)
+//   [6..21] 16 bytes → 4 bits bajos por valor
+// Valor final: d * (nibble_bajo + (high_bit << 4) - 16)
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeQ5_0(const std::vector<uint8_t>& raw, size_t n) {
+    const size_t BLOCK_SIZE = 22;
+    const size_t BLOCK_VALUES = 32;
+
+    size_t nBlocks = n / BLOCK_VALUES;
+    std::vector<float> out(n, 0.0f);
+
+    for (size_t b = 0; b < nBlocks; b++) {
+        const uint8_t* block = raw.data() + b * BLOCK_SIZE;
+
+        uint16_t dRaw;
+        std::memcpy(&dRaw, block, 2);
+        float d = f16ToF32(dRaw);
+
+        uint32_t qh;
+        std::memcpy(&qh, block + 2, 4);
+
+        const uint8_t* qs = block + 6;
+        for (size_t i = 0; i < 16; i++) {
+            uint8_t byte = qs[i];
+
+            // Valores bajos (posición i)
+            uint8_t lo_lo = byte & 0x0F;
+            uint8_t hi_lo = (qh >> i) & 1;
+            int x_lo = (lo_lo | (hi_lo << 4)) - 16;
+            out[b * BLOCK_VALUES + i] = d * (float)x_lo;
+
+            // Valores altos (posición i + 16)
+            uint8_t lo_hi = byte >> 4;
+            uint8_t hi_hi = (qh >> (i + 16)) & 1;
+            int x_hi = (lo_hi | (hi_hi << 4)) - 16;
+            out[b * BLOCK_VALUES + i + 16] = d * (float)x_hi;
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Q6_K — Bloques de 256 valores
+// Estructura por super-bloque (210 bytes):
+//   [0..127]    ql: 128 bytes → 4 bits bajos de 256 valores
+//   [128..191]  qh: 64 bytes → 2 bits altos
+//   [192..207]  scales: 16 × int8
+//   [208..209]  float16 d (escala global)
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeQ6_K(const std::vector<uint8_t>& raw, size_t n) {
+    const size_t BLOCK_SIZE = 210;
+    const size_t BLOCK_VALUES = 256;
+
+    size_t nBlocks = n / BLOCK_VALUES;
+    std::vector<float> out(n, 0.0f);
+
+    for (size_t b = 0; b < nBlocks; b++) {
+        const uint8_t* block = raw.data() + b * BLOCK_SIZE;
+
+        const uint8_t* ql = block;
+        const uint8_t* qh = block + 128;
+        const int8_t* scales = reinterpret_cast<const int8_t*>(block + 192);
+
+        uint16_t dRaw;
+        std::memcpy(&dRaw, block + 208, 2);
+        float d = f16ToF32(dRaw);
+
+        // Procesar de a grupos de 128 valores (2 pasadas por bloque)
+        for (int half = 0; half < 2; half++) {
+            for (size_t i = 0; i < 128; i++) {
+                // 4 bits bajos
+                int ql_val;
+                if (i < 64) {
+                    ql_val = (ql[half * 64 + i] & 0x0F);
+                } else {
+                    ql_val = (ql[half * 64 + (i - 64)] >> 4);
+                }
+
+                // 2 bits altos
+                int qh_val;
+                int qh_byte_idx = (half * 128 + i) / 4;
+                int qh_shift = ((half * 128 + i) % 4) * 2;
+                qh_val = (qh[qh_byte_idx] >> qh_shift) & 0x03;
+
+                // Valor de 6 bits
+                int q6 = ql_val | (qh_val << 4);
+
+                // Escala (cada 16 valores)
+                int scale_idx = (half * 128 + i) / 16;
+                float sc = (float)scales[scale_idx];
+
+                out[b * BLOCK_VALUES + half * 128 + i] = d * sc * (float)(q6 - 32);
+            }
+        }
+    }
+    return out;
+}
+
+
+// ============================================================================
+// Q4_K — Bloques de 256 valores (144 bytes por bloque)
+// Estructura por super-bloque:
+//   [0..1]    float16 d    (escala global)
+//   [2..3]    float16 dmin (escala mínima)
+//   [4..15]   12 bytes de scales (8 sub-scales de 6 bits empaquetados)
+//   [16..143] 128 bytes con 4 bits por valor (256 valores totales)
+// Valor final: d * scale[i] - dmin * min[i]
+// Nota: implementación simplificada (ignora mins específicos por sub-bloque)
+// ============================================================================
+std::vector<float> Dequantizer::dequantizeQ4_K(const std::vector<uint8_t>& raw, size_t n) {
+    const size_t BLOCK_SIZE = 144;
+    const size_t BLOCK_VALUES = 256;
+
+    size_t nBlocks = n / BLOCK_VALUES;
+    size_t requiredBytes = nBlocks * BLOCK_SIZE;
+
+    if (raw.size() < requiredBytes) {
+        std::cerr << "[Dequantizer] ⚠️  Q4_K: buffer insuficiente. "
+                  << "Esperado: " << requiredBytes << " bytes, "
+                  << "recibido: " << raw.size() << " bytes\n";
+        nBlocks = raw.size() / BLOCK_SIZE;
+    }
+
+    std::vector<float> out(n, 0.0f);
+
+    for (size_t b = 0; b < nBlocks; b++) {
+        const uint8_t* block = raw.data() + b * BLOCK_SIZE;
+
+        // Escala global d (float16)
+        uint16_t dRaw;
+        std::memcpy(&dRaw, block, 2);
+        float d = f16ToF32(dRaw);
+
+        // Escala mínima dmin (float16)
+        uint16_t dminRaw;
+        std::memcpy(&dminRaw, block + 2, 2);
+        float dmin = f16ToF32(dminRaw);
+
+        // 12 bytes de scales empaquetados (8 sub-scales de 6 bits)
+        // Formato: cada sub-scale ocupa 6 bits + 6 bits para los mins
+        // Extraemos solo los scales (6 bits)
+        uint8_t scales[8];
+        const uint8_t* sc = block + 4;
+        // Simplificación: extraer los primeros 6 bits de cada byte
+        for (int i = 0; i < 8; i++) {
+            scales[i] = sc[i] & 0x3F;  // primeros 6 bits
+        }
+
+        // 128 bytes de 4 bits = 256 valores
+        const uint8_t* qs = block + 16;
+
+        for (int i = 0; i < 256; i++) {
+            // Cada byte tiene 2 valores de 4 bits
+            int byteIdx = i / 2;
+            uint8_t byte = qs[byteIdx];
+            uint8_t nibble = (i % 2 == 0) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+
+            // Sub-bloque (16 sub-bloques de 16 valores)
+            int subBlock = i / 32;  // 8 sub-bloques de 32 valores
+            float sc_val = (float)scales[subBlock];
+
+            // Valor dequantizado (simplificación: sin el término dmin*min)
+            out[b * BLOCK_VALUES + i] = d * sc_val * (float)nibble - dmin;
+        }
+    }
+
+    return out;
+}
+
+} // namespace qnss

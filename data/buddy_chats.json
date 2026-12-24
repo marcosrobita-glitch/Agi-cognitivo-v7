@@ -1,0 +1,17 @@
+[
+  {
+    "id": "buddy-main",
+    "title": "Auditoría Principal",
+    "createdAt": "2026-12-12T08:56:22.189Z",
+    "updatedAt": "2026-12-12T08:56:22.189Z",
+    "messages": [
+      {
+        "id": "27174bce-127b-4190-9e19-95f576073cfc",
+        "role": "assistant",
+        "ts": "2026-12-12T08:56:22.189Z",
+        "modeUsed": "autonomous_auditor",
+        "content": "Soy Buddy Auditor del Sistema. Puedo inspeccionar el backend Linux (RAM, modelos FSS, cadena SHA-256, rutas API), leer tu vista actual del frontend y ejecutar llamadas a APIs de terceros de forma autónoma, pidiendo aprobación antes de intervenir."
+      }
+    ]
+  }
+]

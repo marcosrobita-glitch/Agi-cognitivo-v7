@@ -1,0 +1,16 @@
+n_layers=24
+d_model=896
+n_heads=14
+n_kv_heads=2
+head_dim=64
+d_ff=4864
+vocab=151936
+ctx=2048
+bos=-1
+eos=151645
+rope_theta=1000000.0
+rms_eps=9.999999974752427e-07
+rope_neox=1
+arch=qwen2
+model_name=Qwen2.5 0.5B Instruct
+eos2=151643

@@ -1,0 +1,228 @@
+{
+  "formato": "axioma-qnss/1",
+  "nombre": "qwen2.5-0.5b-instruct",
+  "licencia": "apache-2.0",
+  "fuente": "Ollama qwen2.5:0.5b",
+  "creado": "2026-11-29T18:42:56Z",
+  "arquitectura": {
+    "n_layers": "24",
+    "d_model": "896",
+    "n_heads": "14",
+    "n_kv_heads": "2",
+    "head_dim": "64",
+    "d_ff": "4864",
+    "vocab": "151936",
+    "ctx": "2048",
+    "bos": "-1",
+    "eos": "151645",
+    "rope_theta": "1000000.0",
+    "rms_eps": "9.999999974752427e-07",
+    "rope_neox": "1",
+    "arch": "qwen2",
+    "eos2": "151643"
+  },
+  "bos": -1,
+  "tokens_fin": [
+    151645,
+    151643
+  ],
+  "total_bytes": 395683349,
+  "lectura_por_token_bytes": 309008384,
+  "archivos": [
+    {
+      "nombre": "axioma_config.txt",
+      "rol": "configuracion",
+      "bytes": 229,
+      "sha256": "eabd0fe44da4a7e146cac210bb22197e10ea3ea711f36b0fe7838b7d5d08eeba"
+    },
+    {
+      "nombre": "embedding.bin",
+      "rol": "embedding",
+      "bytes": 85084160,
+      "sha256": "5f19210b947fe7fc02dea81b9deb47b60262318229ba0ed582a09eeafae572e6"
+    },
+    {
+      "nombre": "output.bin",
+      "rol": "salida",
+      "bytes": 85084160,
+      "sha256": "5f19210b947fe7fc02dea81b9deb47b60262318229ba0ed582a09eeafae572e6"
+    },
+    {
+      "nombre": "output_norm.bin",
+      "rol": "norma_salida",
+      "bytes": 3584,
+      "sha256": "93a01a6db3419e85320a244bbf8ae81c43033b1d10c342bea3797ff2ce348390"
+    },
+    {
+      "nombre": "vocab.bin",
+      "rol": "vocabulario",
+      "bytes": 1586992,
+      "sha256": "12def622c56bec14dce154dbe0253b1c5e1d70678547580c6cfc3142ea4c9807"
+    },
+    {
+      "nombre": "blk.0.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "3aa77eb16bd0e78486942e84419b9223823c6738933bff3664c58e2bdd37f712"
+    },
+    {
+      "nombre": "blk.1.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "aa7b06dd1a35443b6dcf33e932d5711cdf35a4236ed4f4b19607c852f346bc9f"
+    },
+    {
+      "nombre": "blk.2.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "a2dbf4ff4892446b397a6ae6b5e555ae1128aba32a7fbf834b40dc22a72c3480"
+    },
+    {
+      "nombre": "blk.3.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "c9c98447e685fa8596fd76e30e9b7017b2913443e453d0432149b88fc0c40b6c"
+    },
+    {
+      "nombre": "blk.4.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "4a62d830f0aefb4bfb5c3d91169f7260b0fe59fb55b691166cda10ee667caf9c"
+    },
+    {
+      "nombre": "blk.5.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "f64f5f033cfde77998357b903063f37f4e08530d6701de25551849e90ba94dc6"
+    },
+    {
+      "nombre": "blk.6.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "fe821cd8e64c08262423d57bf43431a9cc34213b64d5b72f41e40df147ee5883"
+    },
+    {
+      "nombre": "blk.7.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "56985ee00e075f641cc8a17eef750644fd31aeb095f53c7e9181f56fb44a527b"
+    },
+    {
+      "nombre": "blk.8.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "fc501a6c2dacde08e83f0084469f96a2d30c7487cd0496ef261d9902dd26f3b5"
+    },
+    {
+      "nombre": "blk.9.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "437112b424b9fdfc226e7d186f87f70cf44cd64756390a973e306ae81e734c39"
+    },
+    {
+      "nombre": "blk.10.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "f428a223935cdb673c25b3c0f959c666b6756f3ab1cb893616bba74dd67bbad0"
+    },
+    {
+      "nombre": "blk.11.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "35b5049fc477784f49240e5ea224e5419de0aa532d0ba004a508b2b88574c277"
+    },
+    {
+      "nombre": "blk.12.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "2581cff241e108e484d26e08a5d52f570852f4251313e54f7c36e40a8f74b205"
+    },
+    {
+      "nombre": "blk.13.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "7d2b4241d4fe2161c740e0ba10e5560c34b42525b0054e1b25d696601914659e"
+    },
+    {
+      "nombre": "blk.14.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "4aae5a4b5172b8048432c92106bb96063776401523f0f041ab94ef98ed6be4dd"
+    },
+    {
+      "nombre": "blk.15.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "97c314037b20c90a9f1f2365f966cef8b791819ec7e0cd48d2902d14649d2f2d"
+    },
+    {
+      "nombre": "blk.16.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "3c0964822873c51ed32f54f8e5be16c86abfcdcd655dbfd228ecfbcaf99b8fb4"
+    },
+    {
+      "nombre": "blk.17.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "5ac96482738986347c30b8f160d3f67acbbe16a3d1c88f94adb5cd6eca857da0"
+    },
+    {
+      "nombre": "blk.18.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "90787e585025beebf5f015b5a019cffd984a506b0fe7ccc911f280b4e5775c12"
+    },
+    {
+      "nombre": "blk.19.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "32d80cfadaa3cb3a8f7acb7c011d5660990e270ace1c2d2a0975c1a0d259eaf5"
+    },
+    {
+      "nombre": "blk.20.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "dcd35ae789cd17c8d5a5fbef84eb01601afc1427f583820ba088e66bce377afd"
+    },
+    {
+      "nombre": "blk.21.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "b2be4634cf68efcee81d4659a0698f3f0043cd4def19844cb9413cfbe0092a29"
+    },
+    {
+      "nombre": "blk.22.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "d5d69393ea37b6e6cc1c7c0afa2b8ad114502f572f2f5b6a1ee73eb09e941cb8"
+    },
+    {
+      "nombre": "blk.23.bin",
+      "rol": "capa",
+      "bytes": 9330176,
+      "sha256": "cbbcde542255ab9134c26e1194822a706f220862937c53870cea7f95cd19e252"
+    }
+  ],
+  "modelo_hash": "079323fec620f39cd14eaa3e94cc32dbc18b763a706513cb1b78c2bf158945ce",
+  "dorada": {
+    "prompt": "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n",
+    "tokens": 12,
+    "ids": [
+      785,
+      6722,
+      315,
+      9625,
+      374,
+      12095,
+      13,
+      760,
+      318,
+      6213,
+      91,
+      151643
+    ],
+    "ram_pico_mb": 29
+  },
+  "adaptador_de": null
+}

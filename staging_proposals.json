@@ -1,0 +1,20 @@
+[
+  {
+    "id": "7a2b9f3d",
+    "version": "2.6.1",
+    "timestamp": "2026-12-03T08:56:28.086Z",
+    "score": 934.5,
+    "accuracy": 1,
+    "p95_ms": 12.4,
+    "source": "import math\nclass OptimizedCore:\n    def execute_core_logic(self, data):\n        # Parche de optimización cuaterniónica v2.6.1\n        if isinstance(data, bool) or not isinstance(data, (int, float)):\n            raise TypeError(\"Se requiere dato numérico\")\n        if not math.isfinite(data):\n            raise ValueError(\"Valor no finito\")\n        return data * 1.25 + 3.0"
+  },
+  {
+    "id": "a4f81c9e",
+    "version": "2.6.2",
+    "timestamp": "2026-12-03T07:56:28.086Z",
+    "score": 912,
+    "accuracy": 1,
+    "p95_ms": 18.2,
+    "source": "import math\nclass OptimizedCore:\n    def execute_core_logic(self, data):\n        # Despliegue con aproximación Taylor para senos complejos\n        if not math.isfinite(data):\n            return 0.0\n        return (data * 1.25) + 3.0"
+  }
+]

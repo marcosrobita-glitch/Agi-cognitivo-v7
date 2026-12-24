@@ -1,0 +1,125 @@
+// QNSS FSS — Rutas HTTP
+import express from 'express';
+import crypto from 'crypto';
+import { store } from './store.js';
+
+export const router = express.Router();
+
+// ─── Middleware de autenticación ─────────────────────────
+function requireKey(req, res, next) {
+  const key = req.header('X-FSS-Key') || req.query.key;
+  if (!key) return res.status(401).json({ error: 'X-FSS-Key requerida' });
+  const client = store.getClientByKey(key);
+  if (!client) return res.status(401).json({ error: 'API key inválida' });
+  store.touchClient(key);
+  req.client = client;
+  next();
+}
+
+// ─── /api/fss/stats ──────────────────────────────────────
+router.get('/stats', requireKey, (req, res) => {
+  res.json(store.getStats());
+});
+
+// ─── /api/fss/fragments (listar) ─────────────────────────
+router.get('/fragments', requireKey, (req, res) => {
+  const { modelId, limit, offset } = req.query;
+  const list = store.listFragments({
+    modelId,
+    limit: parseInt(limit) || 100,
+    offset: parseInt(offset) || 0,
+  });
+  res.json(list);
+});
+
+// ─── /api/fss/fragments (crear) ──────────────────────────
+router.post('/fragments', requireKey, express.json({ limit: '200mb' }), (req, res) => {
+  try {
+    const { name, data, modelId, metadata, cid } = req.body;
+    if (!name || !data) return res.status(400).json({ error: 'name y data requeridos' });
+
+    const buffer = Buffer.from(data, 'base64');
+    const id = crypto.randomUUID();
+
+    store.addFragment({
+      id,
+      name,
+      sizeBytes: buffer.length,
+      modelId,
+      s3Key: `fragments/${id}/${name}`,
+      cid,
+      metadata,
+      createdAt: Date.now(),
+    });
+
+    // Guardar bytes en data/fragments/
+    import('fs').then(fs => {
+      const dir = `./data/fragments/${id}`;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(`${dir}/${name}`, buffer);
+    });
+
+    res.json({
+      ok: true,
+      fragment: {
+        id, name, sizeBytes: buffer.length, modelId, cid,
+        createdAt: Date.now(),
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── /api/fss/fragments/:id (leer metadata) ──────────────
+router.get('/fragments/:id', requireKey, (req, res) => {
+  const f = store.getFragment(req.params.id);
+  if (!f) return res.status(404).json({ error: 'no encontrado' });
+  res.json(f);
+});
+
+// ─── /api/fss/fragments/:id/data (leer bytes) ────────────
+router.get('/fragments/:id/data', requireKey, async (req, res) => {
+  const f = store.getFragment(req.params.id);
+  if (!f) return res.status(404).json({ error: 'no encontrado' });
+
+  try {
+    const fs = await import('fs');
+    const filePath = `./data/fragments/${f.id}/${f.name}`;
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'archivo no encontrado en disco' });
+    }
+    const buffer = fs.readFileSync(filePath);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(buffer);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── /api/fss/fragments/:id (borrar) ─────────────────────
+router.delete('/fragments/:id', requireKey, (req, res) => {
+  const ok = store.deleteFragment(req.params.id);
+  res.json({ ok });
+});
+
+// ─── /api/fss/models ─────────────────────────────────────
+router.get('/models', requireKey, (req, res) => {
+  res.json(store.listModels());
+});
+
+router.post('/models', requireKey, (req, res) => {
+  const { id, name, sizeBytes } = req.body;
+  if (!name) return res.status(400).json({ error: 'name requerido' });
+  const modelId = id || crypto.randomUUID();
+  store.addModel({ id: modelId, name, sizeBytes, status: 'ready', progress: 100 });
+  res.json({ ok: true, model: store.getModel(modelId) });
+});
+
+router.get('/models/:id', requireKey, (req, res) => {
+  const m = store.getModel(req.params.id);
+  if (!m) return res.status(404).json({ error: 'no encontrado' });
+  res.json(m);
+});

@@ -1,0 +1,168 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Individual Google session isolation: each verified Google user can only access their own /users/{uid} tree
+    function isSessionOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    // Strict owner-admin privilege check
+    function isAuthorizedOwnerEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'marcosrobita@gmail.com';
+    }
+
+    // Validation Blueprints (synchronized with firebase-blueprint.json)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'role', 'lastActiveAt']) &&
+             data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'role', 'interactionCount', 'createdAt', 'lastActiveAt']) &&
+             data.uid == userId &&
+             data.uid is string &&
+             data.uid.size() <= 128 &&
+             data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.role in ['user', 'owner'] &&
+             (data.role == 'user' || isAuthorizedOwnerEmail()) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 254)) &&
+             (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1000)) &&
+             (!('interactionCount' in data) || (data.interactionCount is number && data.interactionCount >= 0)) &&
+             (!('createdAt' in data) || data.createdAt is timestamp) &&
+             data.lastActiveAt == request.time;
+    }
+
+    function isValidUserConfig(data) {
+      return data.keys().hasAll(['reasoningPrompt']) &&
+             data.keys().hasOnly(['reasoningPrompt', 'temperature', 'topK', 'displayName', 'updatedAt']) &&
+             data.reasoningPrompt is string &&
+             data.reasoningPrompt.size() <= 5000 &&
+             (!('temperature' in data) || (data.temperature is number && data.temperature >= 0 && data.temperature <= 2)) &&
+             (!('topK' in data) || (data.topK is number && data.topK >= 1 && data.topK <= 200)) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+             (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidUserInteraction(data, userId) {
+      return data.keys().hasAll(['ownerUid', 'tab', 'query', 'timestamp']) &&
+             data.keys().hasOnly(['ownerUid', 'tab', 'query', 'responseSnippet', 'provider', 'timestamp']) &&
+             data.ownerUid == userId &&
+             data.ownerUid is string &&
+             data.ownerUid.size() <= 128 &&
+             data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.tab is string &&
+             data.tab.size() <= 64 &&
+             data.query is string &&
+             data.query.size() <= 2000 &&
+             (!('responseSnippet' in data) || (data.responseSnippet is string && data.responseSnippet.size() <= 2000)) &&
+             (!('provider' in data) || (data.provider is string && data.provider.size() <= 120)) &&
+             data.timestamp == request.time;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['role', 'content', 'timestamp']) &&
+             data.keys().hasOnly(['role', 'content', 'timestamp']) &&
+             data.role in ['user', 'assistant', 'system'] &&
+             data.content is string &&
+             data.content.size() <= 100000 &&
+             data.timestamp == request.time;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['createdAt']) &&
+             data.keys().hasOnly(['title', 'createdAt', 'updatedAt']) &&
+             (!('title' in data) || (data.title is string && data.title.size() <= 500)) &&
+             data.createdAt is timestamp &&
+             (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    // Per-user isolated workspace
+    match /users/{userId} {
+      allow get: if isSessionOwner(userId) && isValidId(userId);
+
+      // Private PII profile document isolated strictly to owning user
+      match /profile/{profileId} {
+        allow get: if isSessionOwner(userId) && profileId == 'info';
+        allow create: if isSessionOwner(userId)
+                      && profileId == 'info'
+                      && isValidUserProfile(incoming(), userId)
+                      && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
+        allow update: if isSessionOwner(userId)
+                      && profileId == 'info'
+                      && isValidUserProfile(incoming(), userId)
+                      && incoming().uid == existing().uid
+                      && incoming().role == existing().role
+                      && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+                      && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'interactionCount', 'lastActiveAt']);
+      }
+
+      match /configs/{configId} {
+        allow get: if isSessionOwner(userId) && isValidId(configId);
+        allow list: if isSessionOwner(userId);
+        allow create: if isSessionOwner(userId) && isValidId(configId) && isValidUserConfig(incoming());
+        allow update: if isSessionOwner(userId)
+                      && isValidId(configId)
+                      && isValidUserConfig(incoming())
+                      && incoming().diff(existing()).affectedKeys().hasOnly(['reasoningPrompt', 'temperature', 'topK', 'displayName', 'updatedAt']);
+      }
+
+      match /interactions/{interactionId} {
+        allow get: if isSessionOwner(userId) && isValidId(interactionId);
+        allow list: if isSessionOwner(userId) && resource.data.ownerUid == request.auth.uid;
+        allow create: if isSessionOwner(userId)
+                      && isValidId(interactionId)
+                      && isValidUserInteraction(incoming(), userId);
+        allow delete: if isSessionOwner(userId) && isValidId(interactionId);
+      }
+
+      match /conversations/{convId} {
+        allow get: if isSessionOwner(userId) && isValidId(convId);
+        allow list: if isSessionOwner(userId);
+        allow create: if isSessionOwner(userId)
+                      && isValidId(convId)
+                      && isValidConversation(incoming())
+                      && incoming().createdAt == request.time;
+        allow update: if isSessionOwner(userId)
+                      && isValidId(convId)
+                      && isValidConversation(incoming())
+                      && incoming().createdAt == existing().createdAt
+                      && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']);
+        allow delete: if isSessionOwner(userId) && isValidId(convId);
+
+        match /messages/{messageId} {
+          allow get: if isSessionOwner(userId) && isValidId(convId) && isValidId(messageId);
+          allow list: if isSessionOwner(userId) && isValidId(convId);
+          allow create: if isSessionOwner(userId)
+                        && isValidId(convId)
+                        && isValidId(messageId)
+                        && isValidMessage(incoming())
+                        && exists(/databases/$(database)/documents/users/$(userId)/conversations/$(convId));
+        }
+      }
+    }
+  }
+}

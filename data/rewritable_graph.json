@@ -1,0 +1,487 @@
+{
+  "revision": 3,
+  "lastMutation": {
+    "revision": 3,
+    "type": "delete_node",
+    "summary": "Nodo eliminado: smoke_test_node",
+    "timestamp": 1798056403246,
+    "affectedNodeIds": [
+      "node_smoke_test_node_5092"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "node_código_9444",
+      "value": 0.75,
+      "domain": "tecnologia",
+      "importance": 0.8,
+      "confidence": 0.85,
+      "context": "base_tecnologia",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_memoria_7598",
+        "node_inferencia_9784",
+        "node_inmutabilidad_2137"
+      ],
+      "metadata": {
+        "concept": "código",
+        "base": true
+      }
+    },
+    {
+      "id": "node_lógica_8531",
+      "value": 0.65,
+      "domain": "tecnologia",
+      "importance": 0.7,
+      "confidence": 0.85,
+      "context": "base_tecnologia",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_optimización_1627",
+        "node_diagnóstico_2663",
+        "node_distribución_3964"
+      ],
+      "metadata": {
+        "concept": "lógica",
+        "base": true
+      }
+    },
+    {
+      "id": "node_optimización_1627",
+      "value": 0.55,
+      "domain": "tecnologia",
+      "importance": 0.6,
+      "confidence": 0.85,
+      "context": "base_tecnologia",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_lógica_8531",
+        "node_memoria_7598",
+        "node_aprendizaje_6188",
+        "node_inferencia_9784"
+      ],
+      "metadata": {
+        "concept": "optimización",
+        "base": true
+      }
+    },
+    {
+      "id": "node_memoria_7598",
+      "value": 0.85,
+      "domain": "cognitiva",
+      "importance": 0.9,
+      "confidence": 0.85,
+      "context": "base_cognitiva",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_código_9444",
+        "node_optimización_1627",
+        "node_diagnóstico_2663",
+        "node_tratamiento_6640",
+        "node_emergencia_7119",
+        "node_inmutabilidad_2137"
+      ],
+      "metadata": {
+        "concept": "memoria",
+        "base": true
+      }
+    },
+    {
+      "id": "node_aprendizaje_6188",
+      "value": 0.8,
+      "domain": "cognitiva",
+      "importance": 0.85,
+      "confidence": 0.85,
+      "context": "base_cognitiva",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_optimización_1627",
+        "node_inferencia_9784",
+        "node_emergencia_7119",
+        "node_distribución_3964",
+        "node_inmutabilidad_2137"
+      ],
+      "metadata": {
+        "concept": "aprendizaje",
+        "base": true
+      }
+    },
+    {
+      "id": "node_inferencia_9784",
+      "value": 0.7,
+      "domain": "cognitiva",
+      "importance": 0.75,
+      "confidence": 0.85,
+      "context": "base_cognitiva",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_código_9444",
+        "node_optimización_1627",
+        "node_aprendizaje_6188",
+        "node_emergencia_7119",
+        "node_distribución_3964",
+        "node_inmutabilidad_2137"
+      ],
+      "metadata": {
+        "concept": "inferencia",
+        "base": true
+      }
+    },
+    {
+      "id": "node_diagnóstico_2663",
+      "value": 0.72,
+      "domain": "medicina",
+      "importance": 0.8,
+      "confidence": 0.85,
+      "context": "base_medicina",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_lógica_8531",
+        "node_memoria_7598",
+        "node_emergencia_7119"
+      ],
+      "metadata": {
+        "concept": "diagnóstico",
+        "base": true
+      }
+    },
+    {
+      "id": "node_tratamiento_6640",
+      "value": 0.68,
+      "domain": "medicina",
+      "importance": 0.7,
+      "confidence": 0.85,
+      "context": "base_medicina",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_memoria_7598"
+      ],
+      "metadata": {
+        "concept": "tratamiento",
+        "base": true
+      }
+    },
+    {
+      "id": "node_emergencia_7119",
+      "value": 0.88,
+      "domain": "medicina",
+      "importance": 0.9,
+      "confidence": 0.85,
+      "context": "base_medicina",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_memoria_7598",
+        "node_aprendizaje_6188",
+        "node_inferencia_9784",
+        "node_diagnóstico_2663"
+      ],
+      "metadata": {
+        "concept": "emergencia",
+        "base": true
+      }
+    },
+    {
+      "id": "node_distribución_3964",
+      "value": 0.5,
+      "domain": "redes",
+      "importance": 0.6,
+      "confidence": 0.85,
+      "context": "base_redes",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_lógica_8531",
+        "node_aprendizaje_6188",
+        "node_inferencia_9784"
+      ],
+      "metadata": {
+        "concept": "distribución",
+        "base": true
+      }
+    },
+    {
+      "id": "node_inmutabilidad_2137",
+      "value": 0.82,
+      "domain": "distribuido",
+      "importance": 0.85,
+      "confidence": 0.85,
+      "context": "base_distribuido",
+      "usage_count": 1,
+      "last_used": 1798056390903,
+      "connections": [
+        "node_código_9444",
+        "node_memoria_7598",
+        "node_aprendizaje_6188",
+        "node_inferencia_9784"
+      ],
+      "metadata": {
+        "concept": "inmutabilidad",
+        "base": true
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_node_código_9444_node_memoria_7598",
+      "source_id": "node_código_9444",
+      "target_id": "node_memoria_7598",
+      "weight": 0.08912009382498015,
+      "relationship_type": "activates",
+      "strength": 0.6794445095484718,
+      "confidence": 0.8760033066157038,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_código_9444_node_inferencia_9784",
+      "source_id": "node_código_9444",
+      "target_id": "node_inferencia_9784",
+      "weight": -0.08082982242444472,
+      "relationship_type": "activates",
+      "strength": 0.5915398203740382,
+      "confidence": 0.8021318266867872,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_código_9444_node_inmutabilidad_2137",
+      "source_id": "node_código_9444",
+      "target_id": "node_inmutabilidad_2137",
+      "weight": 0.3691097713890314,
+      "relationship_type": "activates",
+      "strength": 0.5358629215374925,
+      "confidence": 0.9225528725218398,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_lógica_8531_node_optimización_1627",
+      "source_id": "node_lógica_8531",
+      "target_id": "node_optimización_1627",
+      "weight": 0.13292695609010294,
+      "relationship_type": "contextualizes",
+      "strength": 0.5734537579414086,
+      "confidence": 0.9466799173113878,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_lógica_8531_node_diagnóstico_2663",
+      "source_id": "node_lógica_8531",
+      "target_id": "node_diagnóstico_2663",
+      "weight": 0.44833210652882177,
+      "relationship_type": "modulates",
+      "strength": 0.8767566076675126,
+      "confidence": 0.9270278408903478,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_lógica_8531_node_distribución_3964",
+      "source_id": "node_lógica_8531",
+      "target_id": "node_distribución_3964",
+      "weight": 0.2797054998113839,
+      "relationship_type": "modulates",
+      "strength": 0.8015321197574492,
+      "confidence": 0.8983547653368352,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_optimización_1627_node_memoria_7598",
+      "source_id": "node_optimización_1627",
+      "target_id": "node_memoria_7598",
+      "weight": 0.3491997265790098,
+      "relationship_type": "modulates",
+      "strength": 0.8582262615890472,
+      "confidence": 0.9187550904030792,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_optimización_1627_node_aprendizaje_6188",
+      "source_id": "node_optimización_1627",
+      "target_id": "node_aprendizaje_6188",
+      "weight": -0.028700753701622575,
+      "relationship_type": "modulates",
+      "strength": 0.7419255983534934,
+      "confidence": 0.9029693389792213,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_optimización_1627_node_inferencia_9784",
+      "source_id": "node_optimización_1627",
+      "target_id": "node_inferencia_9784",
+      "weight": 0.39035308255374274,
+      "relationship_type": "contextualizes",
+      "strength": 0.8173874798108749,
+      "confidence": 0.8347952706855525,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_memoria_7598_node_diagnóstico_2663",
+      "source_id": "node_memoria_7598",
+      "target_id": "node_diagnóstico_2663",
+      "weight": -0.15743561629851982,
+      "relationship_type": "modulates",
+      "strength": 0.756836024407844,
+      "confidence": 0.7770224955505158,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_memoria_7598_node_tratamiento_6640",
+      "source_id": "node_memoria_7598",
+      "target_id": "node_tratamiento_6640",
+      "weight": 0.14440807472403747,
+      "relationship_type": "modulates",
+      "strength": 0.5936012673794948,
+      "confidence": 0.8815108515963597,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_memoria_7598_node_emergencia_7119",
+      "source_id": "node_memoria_7598",
+      "target_id": "node_emergencia_7119",
+      "weight": 0.006710581625839618,
+      "relationship_type": "modulates",
+      "strength": 0.6823139038825443,
+      "confidence": 0.9461661995662894,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_memoria_7598_node_inmutabilidad_2137",
+      "source_id": "node_memoria_7598",
+      "target_id": "node_inmutabilidad_2137",
+      "weight": 0.03083230589931714,
+      "relationship_type": "contextualizes",
+      "strength": 0.8328667305803317,
+      "confidence": 0.9475835680299847,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_aprendizaje_6188_node_inferencia_9784",
+      "source_id": "node_aprendizaje_6188",
+      "target_id": "node_inferencia_9784",
+      "weight": 0.04579705832874397,
+      "relationship_type": "activates",
+      "strength": 0.7699145765583879,
+      "confidence": 0.8587865230590558,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_aprendizaje_6188_node_emergencia_7119",
+      "source_id": "node_aprendizaje_6188",
+      "target_id": "node_emergencia_7119",
+      "weight": -0.048023358361608315,
+      "relationship_type": "contextualizes",
+      "strength": 0.534931318282164,
+      "confidence": 0.8170115827538484,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_aprendizaje_6188_node_distribución_3964",
+      "source_id": "node_aprendizaje_6188",
+      "target_id": "node_distribución_3964",
+      "weight": 0.4239199920406673,
+      "relationship_type": "activates",
+      "strength": 0.6462397455245004,
+      "confidence": 0.8211190420129091,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_aprendizaje_6188_node_inmutabilidad_2137",
+      "source_id": "node_aprendizaje_6188",
+      "target_id": "node_inmutabilidad_2137",
+      "weight": 0.2335788167049352,
+      "relationship_type": "modulates",
+      "strength": 0.6281125860654485,
+      "confidence": 0.8934964047609828,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_inferencia_9784_node_emergencia_7119",
+      "source_id": "node_inferencia_9784",
+      "target_id": "node_emergencia_7119",
+      "weight": 0.4808002745592408,
+      "relationship_type": "modulates",
+      "strength": 0.5385126870527023,
+      "confidence": 0.7571286908458384,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_inferencia_9784_node_distribución_3964",
+      "source_id": "node_inferencia_9784",
+      "target_id": "node_distribución_3964",
+      "weight": 0.3894267373156533,
+      "relationship_type": "activates",
+      "strength": 0.739642720378612,
+      "confidence": 0.8139780999924418,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_inferencia_9784_node_inmutabilidad_2137",
+      "source_id": "node_inferencia_9784",
+      "target_id": "node_inmutabilidad_2137",
+      "weight": -0.1481784965447909,
+      "relationship_type": "activates",
+      "strength": 0.595426135078449,
+      "confidence": 0.909572837891883,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    },
+    {
+      "id": "edge_node_diagnóstico_2663_node_emergencia_7119",
+      "source_id": "node_diagnóstico_2663",
+      "target_id": "node_emergencia_7119",
+      "weight": -0.018800273077109565,
+      "relationship_type": "activates",
+      "strength": 0.847362790001462,
+      "confidence": 0.9253153675120751,
+      "domain": "general",
+      "usage_count": 0,
+      "last_used": 1798056390903
+    }
+  ],
+  "rewriteHistory": []
+}

@@ -1,0 +1,585 @@
+// ============================================================================
+// QNSS Engine — FSS Client implementation
+// ============================================================================
+#include "fssClient.hpp"
+#include <iostream>
+#include <sstream>
+#include <cstring>
+#include <curl/curl.h>
+
+namespace qnss {
+
+// ─── Callback de libcurl ──────────────────────────────────────────────
+static size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp) {
+    ((std::string*)userp)->append((char*)contents, size * nmemb);
+    return size * nmemb;
+}
+
+// ─── Constructor / Destructor ────────────────────────────────────────
+FSSClient::FSSClient(const std::string& baseUrl, const std::string& apiKey)
+    : baseUrl_(baseUrl), apiKey_(apiKey) {
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    // Ping inicial
+    available_ = ping();
+    if (available_) {
+        if (verbose_) std::cout << "[FSS] ✅ Conectado a " << baseUrl_ << "\n";
+    } else {
+        if (verbose_) std::cout << "[FSS] ⚠️  No disponible en " << baseUrl_ << "\n";
+    }
+}
+
+FSSClient::~FSSClient() {
+    curl_global_cleanup();
+}
+
+// ─── Ping ────────────────────────────────────────────────────────────
+bool FSSClient::ping() {
+    std::string response;
+    if (!httpGet("/", response, false)) return false;
+    return response.find("\"status\":\"ok\"") != std::string::npos;
+}
+
+// ─── HTTP GET ────────────────────────────────────────────────────────
+bool FSSClient::httpGet(const std::string& path, std::string& response, bool needsAuth) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    response.clear();
+
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+
+    std::string url = baseUrl_ + path;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+
+    struct curl_slist* headers = nullptr;
+    if (needsAuth && !apiKey_.empty()) {
+        std::string hdr = "X-FSS-Key: " + apiKey_;
+        headers = curl_slist_append(headers, hdr.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK || httpCode >= 400) {
+        if (verbose_) {
+            std::cerr << "[FSS] GET " << path << " → HTTP " << httpCode
+                      << " (" << curl_easy_strerror(res) << ")\n";
+        }
+        return false;
+    }
+    return true;
+}
+
+// ─── HTTP POST ───────────────────────────────────────────────────────
+bool FSSClient::httpPost(const std::string& path, const std::string& jsonBody,
+                         std::string& response, bool needsAuth) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    response.clear();
+
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+
+    std::string url = baseUrl_ + path;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonBody.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)jsonBody.size());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    if (needsAuth && !apiKey_.empty()) {
+        std::string hdr = "X-FSS-Key: " + apiKey_;
+        headers = curl_slist_append(headers, hdr.c_str());
+    }
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+
+    CURLcode res = curl_easy_perform(curl);
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK || httpCode >= 400) {
+        if (verbose_) {
+            std::cerr << "[FSS] POST " << path << " → HTTP " << httpCode
+                      << " (" << curl_easy_strerror(res) << ")\n";
+        }
+        return false;
+    }
+    return true;
+}
+
+// ─── JSON helpers ────────────────────────────────────────────────────
+std::string FSSClient::jsonEscape(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 32) {
+                    char buf[8]; snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else out += (char)c;
+        }
+    }
+    return out;
+}
+
+std::string FSSClient::extractJsonString(const std::string& json, const std::string& key) {
+    std::string needle = "\"" + key + "\":\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return "";
+    pos += needle.size();
+
+    std::string out;
+    bool esc = false;
+    for (size_t i = pos; i < json.size(); i++) {
+        char c = json[i];
+        if (esc) {
+            switch (c) {
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                default: out += c;
+            }
+            esc = false;
+        } else if (c == '\\') {
+            esc = true;
+        } else if (c == '"') {
+            break;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+int FSSClient::extractJsonInt(const std::string& json, const std::string& key) {
+    std::string needle = "\"" + key + "\":";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return 0;
+    pos += needle.size();
+
+    while (pos < json.size() && isspace(json[pos])) pos++;
+
+    std::string num;
+    while (pos < json.size() && (isdigit(json[pos]) || json[pos] == '-')) {
+        num += json[pos++];
+    }
+    try { return std::stoi(num); } catch (...) { return 0; }
+}
+
+void FSSClient::log(const std::string& msg, bool verbose) {
+    if (verbose) std::cout << "[FSS] " << msg << "\n";
+}
+
+
+// ─── Base64 decode ────────────────────────────────────────────────────
+static const std::string B64_CHARS =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string FSSClient::base64Decode(const std::string& input) {
+    std::vector<int> T(256, -1);
+    for (int i = 0; i < 64; i++) T[(unsigned char)B64_CHARS[i]] = i;
+
+    std::string out;
+    int val = 0, valb = -8;
+    for (unsigned char c : input) {
+        if (c == '=' || c == '\n' || c == '\r') continue;
+        if (T[c] == -1) continue;
+        val = (val << 6) + T[c];
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((char)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+// ─── Query layer ──────────────────────────────────────────────────────
+bool FSSClient::queryLayer(const std::string& modelId, int layerIndex, FSSLayer& outLayer) {
+    std::string path = "/api/fss/models/" + modelId + "/layer/" + std::to_string(layerIndex);
+    std::string response;
+
+    if (!httpGet(path, response)) {
+        log("queryLayer falló para " + modelId + " layer " + std::to_string(layerIndex), verbose_);
+        return false;
+    }
+
+    outLayer.modelId = modelId;
+    outLayer.layerIndex = extractJsonInt(response, "layerIndex");
+    outLayer.tensorCount = extractJsonInt(response, "tensorCount");
+    outLayer.tensors.clear();
+
+    // Parsear el array de tensores (parser minimalista)
+    size_t tensorsStart = response.find("\"tensors\":[");
+    if (tensorsStart == std::string::npos) return false;
+    tensorsStart += 11;  // skip "tensors":[
+
+    size_t pos = tensorsStart;
+    while (pos < response.size()) {
+        // Buscar el próximo "{" que abre un tensor
+        size_t objStart = response.find('{', pos);
+        if (objStart == std::string::npos) break;
+
+        // Buscar el "}" que cierra el tensor (asumiendo sin anidamiento profundo)
+        // El campo "data" es base64 sin llaves, así que el primer "}" cierra el objeto
+        size_t objEnd = response.find('}', objStart);
+        if (objEnd == std::string::npos) break;
+
+        std::string objJson = response.substr(objStart, objEnd - objStart + 1);
+
+        FSSLayerTensor tensor;
+        tensor.name = extractJsonString(objJson, "name");
+        tensor.dtype = extractJsonString(objJson, "dtype");
+        tensor.size = (size_t)extractJsonInt(objJson, "size");
+
+        // Parsear shape [n1,n2,...]
+        size_t shapeStart = objJson.find("\"shape\":[");
+        if (shapeStart != std::string::npos) {
+            shapeStart += 9;
+            size_t shapeEnd = objJson.find(']', shapeStart);
+            std::string shapeStr = objJson.substr(shapeStart, shapeEnd - shapeStart);
+            std::stringstream ss(shapeStr);
+            std::string num;
+            while (std::getline(ss, num, ',')) {
+                try { tensor.shape.push_back(std::stoi(num)); } catch (...) {}
+            }
+        }
+
+        // Decodificar data base64
+        std::string b64 = extractJsonString(objJson, "data");
+        if (!b64.empty()) {
+            std::string raw = base64Decode(b64);
+            tensor.data.assign(raw.begin(), raw.end());
+        }
+
+        outLayer.tensors.push_back(std::move(tensor));
+
+        pos = objEnd + 1;
+
+        // Chequear si terminó el array de tensores
+        size_t nextClose = response.find(']', pos);
+        size_t nextObj = response.find('{', pos);
+        if (nextClose != std::string::npos && (nextObj == std::string::npos || nextClose < nextObj)) {
+            break;
+        }
+    }
+
+    if (verbose_) {
+        std::cout << "[FSS] 📦 Layer " << layerIndex << " servida ("
+                  << outLayer.tensorCount << " tensores, "
+                  << response.size() / 1024 << " KB JSON)\n";
+    }
+    return true;
+}
+
+// ─── Manifest ─────────────────────────────────────────────────────────
+std::string FSSClient::getManifest(const std::string& modelId) {
+    std::string response;
+    // El manifest está en el filesystem del FSS, lo leemos vía endpoint reconstruct
+    // (por ahora devolvemos el JSON del índice reconstruido)
+    std::string path = "/api/fss/models/" + modelId;
+    if (httpGet(path, response)) return response;
+    return "";
+}
+
+// ─── Listados ─────────────────────────────────────────────────────────
+std::string FSSClient::listFragmentedModels() {
+    std::string response;
+    httpGet("/api/fss/models/fragmented", response);
+    return response;
+}
+
+std::string FSSClient::listReconstructed() {
+    std::string response;
+    httpGet("/api/fss/reconstructed", response);
+    return response;
+}
+
+// ─── Build context (RAG) ──────────────────────────────────────────────
+bool FSSClient::buildContext(const std::string& query,
+                              const std::string& gradeName,
+                              const std::string& threadId,
+                              int topK,
+                              FSSContext& outContext) {
+    std::ostringstream body;
+    body << "{"
+         << "\"query\":\"" << jsonEscape(query) << "\","
+         << "\"gradeName\":\"" << jsonEscape(gradeName) << "\","
+         << "\"threadId\":\"" << jsonEscape(threadId) << "\","
+         << "\"topK\":" << topK
+         << "}";
+
+    std::string response;
+    if (!httpPost("/api/fss/context/build", body.str(), response)) {
+        log("buildContext falló", verbose_);
+        return false;
+    }
+
+    outContext.prompt = extractJsonString(response, "prompt");
+
+    // Parsear audit (nested object)
+    size_t auditPos = response.find("\"audit\":{");
+    if (auditPos != std::string::npos) {
+        std::string audit = response.substr(auditPos);
+        outContext.nodesInjected = extractJsonInt(audit, "nodes_injected");
+        outContext.propositionsUsed = extractJsonInt(audit, "propositions_used");
+        outContext.threadMessages = extractJsonInt(audit, "thread_messages");
+        outContext.totalTokensEstimate = extractJsonInt(audit, "total_tokens_estimate");
+    }
+
+    if (verbose_) {
+        std::cout << "[FSS] 🎯 Contexto construido: "
+                  << outContext.nodesInjected << " nodos, "
+                  << outContext.propositionsUsed << " proposiciones, "
+                  << outContext.prompt.size() << " bytes\n";
+    }
+    return !outContext.prompt.empty();
+}
+
+// ─── Hilos ────────────────────────────────────────────────────────────
+bool FSSClient::createThread(const std::string& userId, FSSThread& outThread) {
+    std::ostringstream body;
+    body << "{\"userId\":\"" << jsonEscape(userId) << "\"}";
+
+    std::string response;
+    if (!httpPost("/api/fss/threads", body.str(), response)) return false;
+
+    outThread.threadId = extractJsonString(response, "threadId");
+    outThread.userId = userId;
+    return !outThread.threadId.empty();
+}
+
+bool FSSClient::saveThreadMessage(const std::string& threadId,
+                                   const std::string& role,
+                                   const std::string& content) {
+    std::ostringstream body;
+    body << "{"
+         << "\"role\":\"" << jsonEscape(role) << "\","
+         << "\"content\":\"" << jsonEscape(content) << "\""
+         << "}";
+
+    std::string path = "/api/fss/threads/" + threadId + "/messages";
+    std::string response;
+    return httpPost(path, body.str(), response);
+}
+
+
+// ============================================================================
+// queryLayerRaw — versión binaria (más rápida)
+// GET /api/fss/models/:id/layer/:index/raw
+// Response:
+//   - Content-Type: application/octet-stream
+//   - X-Layer-Index: <int>
+//   - X-Tensor-Count: <int>
+//   - X-Tensor-Metadata: [{"n":"...","s":[...],"d":"...","z":...}, ...]
+//   - Body: bytes crudos concatenados
+// ============================================================================
+struct RawResponse {
+    std::string body;
+    std::string layerIndex;
+    std::string tensorCount;
+    std::string tensorMetadata;
+    long httpCode = 0;
+};
+
+static size_t writeCallbackRaw(void* contents, size_t size, size_t nmemb, void* userp) {
+    ((std::string*)userp)->append((char*)contents, size * nmemb);
+    return size * nmemb;
+}
+
+static size_t headerCallback(char* buffer, size_t size, size_t nitems, void* userdata) {
+    RawResponse* resp = (RawResponse*)userdata;
+    size_t totalSize = size * nitems;
+    std::string header(buffer, totalSize);
+
+    // Detectar headers relevantes
+    if (header.find("X-Layer-Index:") != std::string::npos) {
+        size_t pos = header.find(':');
+        resp->layerIndex = header.substr(pos + 1);
+        while (!resp->layerIndex.empty() && isspace(resp->layerIndex.front()))
+            resp->layerIndex.erase(0, 1);
+        while (!resp->layerIndex.empty() && isspace(resp->layerIndex.back()))
+            resp->layerIndex.pop_back();
+    } else if (header.find("X-Tensor-Count:") != std::string::npos) {
+        size_t pos = header.find(':');
+        resp->tensorCount = header.substr(pos + 1);
+        while (!resp->tensorCount.empty() && isspace(resp->tensorCount.front()))
+            resp->tensorCount.erase(0, 1);
+        while (!resp->tensorCount.empty() && isspace(resp->tensorCount.back()))
+            resp->tensorCount.pop_back();
+    } else if (header.find("X-Tensor-Metadata:") != std::string::npos) {
+        size_t pos = header.find(':');
+        resp->tensorMetadata = header.substr(pos + 1);
+        while (!resp->tensorMetadata.empty() && isspace(resp->tensorMetadata.front()))
+            resp->tensorMetadata.erase(0, 1);
+        while (!resp->tensorMetadata.empty() && isspace(resp->tensorMetadata.back()))
+            resp->tensorMetadata.pop_back();
+    }
+
+    return totalSize;
+}
+
+bool FSSClient::queryLayerRaw(const std::string& modelId, int layerIndex, FSSLayer& outLayer) {
+    std::lock_guard<std::mutex> lk(mtx_);
+
+    std::string url = baseUrl_ + "/api/fss/models/" + modelId
+                    + "/layer/" + std::to_string(layerIndex) + "/raw";
+
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+
+    RawResponse resp;
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallbackRaw);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+
+    struct curl_slist* headers = nullptr;
+    if (!apiKey_.empty()) {
+        std::string hdr = "X-FSS-Key: " + apiKey_;
+        headers = curl_slist_append(headers, hdr.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.httpCode);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK || resp.httpCode >= 400) {
+        if (verbose_) {
+            std::cerr << "[FSS] queryLayerRaw falló: HTTP " << resp.httpCode
+                      << " (" << curl_easy_strerror(res) << ")\n";
+        }
+        return false;
+    }
+
+    // Parsear metadata JSON
+    // Formato: [{"n":"nombre","s":[dims],"d":"dtype","z":size}, ...]
+    outLayer.modelId = modelId;
+    outLayer.layerIndex = layerIndex;
+    outLayer.tensors.clear();
+
+    if (getenv("QNSS_DEBUG_RAW")) {
+        std::cerr << "[DEBUG] queryLayerRaw: HTTP " << resp.httpCode
+                  << " body.size=" << resp.body.size()
+                  << " layerIndex='" << resp.layerIndex << "'"
+                  << " tensorCount='" << resp.tensorCount << "'"
+                  << " metadata.size=" << resp.tensorMetadata.size() << "\n";
+        if (resp.tensorMetadata.size() > 0) {
+            std::cerr << "[DEBUG] metadata[:200]='" << resp.tensorMetadata.substr(0, 200) << "'\n";
+        }
+    }
+
+    try {
+        outLayer.layerIndex = std::stoi(resp.layerIndex);
+        outLayer.tensorCount = std::stoi(resp.tensorCount);
+    } catch (...) {
+        // Fallback
+    }
+
+    // Parser de metadata JSON minimalista
+    size_t pos = 0;
+    while ((pos = resp.tensorMetadata.find('{', pos)) != std::string::npos) {
+        size_t endPos = resp.tensorMetadata.find('}', pos);
+        if (endPos == std::string::npos) break;
+
+        std::string obj = resp.tensorMetadata.substr(pos, endPos - pos + 1);
+
+        FSSLayerTensor tensor;
+
+        // Nombre
+        size_t nPos = obj.find("\"n\":\"");
+        if (nPos != std::string::npos) {
+            size_t start = nPos + 5;
+            size_t end = obj.find('"', start);
+            tensor.name = obj.substr(start, end - start);
+        }
+
+        // dtype
+        size_t dPos = obj.find("\"d\":\"");
+        if (dPos != std::string::npos) {
+            size_t start = dPos + 5;
+            size_t end = obj.find('"', start);
+            tensor.dtype = obj.substr(start, end - start);
+        }
+
+        // Shape
+        size_t sPos = obj.find("\"s\":[");
+        if (sPos != std::string::npos) {
+            size_t start = sPos + 5;
+            size_t end = obj.find(']', start);
+            std::string shapeStr = obj.substr(start, end - start);
+            std::stringstream ss(shapeStr);
+            std::string num;
+            while (std::getline(ss, num, ',')) {
+                try { tensor.shape.push_back(std::stoi(num)); } catch (...) {}
+            }
+        }
+
+        // Size
+        size_t zPos = obj.find("\"z\":");
+        if (zPos != std::string::npos) {
+            size_t start = zPos + 4;
+            size_t end = start;
+            while (end < obj.size() && isdigit(obj[end])) end++;
+            try { tensor.size = std::stoul(obj.substr(start, end - start)); } catch (...) {}
+        }
+
+        outLayer.tensors.push_back(std::move(tensor));
+        pos = endPos + 1;
+    }
+
+    // Ahora asignar los bytes crudos del body a cada tensor según su tamaño
+    size_t offset = 0;
+    for (auto& t : outLayer.tensors) {
+        if (offset + t.size > resp.body.size()) {
+            if (verbose_) {
+                std::cerr << "[FSS] ⚠️  Body truncado para " << t.name
+                          << " (necesita " << t.size << ", disponible "
+                          << (resp.body.size() - offset) << ")\n";
+            }
+            t.size = resp.body.size() - offset;
+        }
+        t.data.assign(resp.body.begin() + offset, resp.body.begin() + offset + t.size);
+        offset += t.size;
+    }
+
+    if (verbose_) {
+        std::cout << "[FSS] 📦 Layer " << layerIndex << " RAW servida ("
+                  << outLayer.tensorCount << " tensores, "
+                  << (resp.body.size() / 1024) << " KB binario)\n";
+    }
+
+    return true;
+}
+
+} // namespace qnss

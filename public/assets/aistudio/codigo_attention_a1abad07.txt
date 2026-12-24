@@ -1,0 +1,433 @@
+// ============================================================================
+// QNSS Engine — Attention + FFN
+// Multi-head attention completa con RoPE, GQA, KV cache
+// + SwiGLU FFN + RMSNorm
+// ============================================================================
+#pragma once
+#include <vector>
+#include <cstdint>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
+#include <numeric>
+
+namespace qnss {
+
+// ============================================================================
+// CONFIGURACIÓN
+// ============================================================================
+struct AttentionConfig {
+    int n_heads = 14;        // cabezas query
+    int n_kv_heads = 2;      // cabezas KV (GQA)
+    int d_model = 896;       // dimensión del modelo
+    int d_head = 64;         // dimensión por cabeza (d_model / n_heads)
+    int max_seq_len = 32768;
+    float rope_theta = 1000000.0f;
+    float rms_eps = 1e-6f;
+
+    int n_kv_heads_eff() const { return n_kv_heads > 0 ? n_kv_heads : n_heads; }
+    int n_groups() const { return n_heads / n_kv_heads_eff(); }
+};
+
+// ============================================================================
+// RoPE — Rotary Position Embedding
+// ============================================================================
+class RoPE {
+    int d_head_;
+    float theta_;
+    std::vector<float> inv_freq_;
+    std::vector<float> cos_cache_;
+    std::vector<float> sin_cache_;
+    int max_pos_ = 0;
+
+public:
+    RoPE(int d_head, float theta = 1000000.0f, int max_pos = 32768)  // Qwen 2.5 usa 1M
+        : d_head_(d_head), theta_(theta), max_pos_(max_pos) {
+        int half = d_head_ / 2;
+        inv_freq_.resize(half);
+        for (int i = 0; i < half; i++) {
+            inv_freq_[i] = 1.0f / std::pow(theta_, 2.0f * i / d_head_);
+        }
+
+        // Precalcular cos/sin para todas las posiciones
+        cos_cache_.resize(max_pos_ * half);
+        sin_cache_.resize(max_pos_ * half);
+        for (int pos = 0; pos < max_pos_; pos++) {
+            for (int i = 0; i < half; i++) {
+                float angle = pos * inv_freq_[i];
+                cos_cache_[pos * half + i] = std::cos(angle);
+                sin_cache_[pos * half + i] = std::sin(angle);
+            }
+        }
+    }
+
+    void apply(float* x, int pos) const {
+        int half = d_head_ / 2;
+        const float* cos_ptr = cos_cache_.data() + pos * half;
+        const float* sin_ptr = sin_cache_.data() + pos * half;
+
+        for (int i = 0; i < half; i++) {
+            float cos_a = cos_ptr[i];
+            float sin_a = sin_ptr[i];
+
+            // Estructura GPT-NeoX: pares (x[2i], x[2i+1])
+            float x0 = x[2 * i];
+            float x1 = x[2 * i + 1];
+            x[2 * i]     = x0 * cos_a - x1 * sin_a;
+            x[2 * i + 1] = x0 * sin_a + x1 * cos_a;
+        }
+    }
+};
+
+// ============================================================================
+// KV Cache — almacena K y V por capa
+// ============================================================================
+class KVCache {
+public:
+    std::vector<std::vector<float>> k_cache_;
+    std::vector<std::vector<float>> v_cache_;
+    int n_layers_;
+    int n_kv_heads_;
+    int d_head_;
+    int max_seq_len_;
+    int current_len_ = 0;
+
+    KVCache(int n_layers, int n_kv_heads, int d_head, int max_seq_len)
+        : n_layers_(n_layers), n_kv_heads_(n_kv_heads), d_head_(d_head),
+          max_seq_len_(max_seq_len) {
+        size_t kv_row = (size_t)n_kv_heads * d_head;
+        k_cache_.resize(n_layers, std::vector<float>(max_seq_len * kv_row, 0.0f));
+        v_cache_.resize(n_layers, std::vector<float>(max_seq_len * kv_row, 0.0f));
+    }
+
+    float* k_ptr(int layer, int pos) {
+        return k_cache_[layer].data() + (size_t)pos * n_kv_heads_ * d_head_;
+    }
+    float* v_ptr(int layer, int pos) {
+        return v_cache_[layer].data() + (size_t)pos * n_kv_heads_ * d_head_;
+    }
+    void advance(int n = 1) { current_len_ += n; }
+    void reset() { current_len_ = 0; }
+    int length() const { return current_len_; }
+    bool hasRoom() const { return current_len_ < max_seq_len_; }
+};
+
+// ============================================================================
+// Kernels matemáticos
+// ============================================================================
+inline void matmul_scalar(const float* W, const float* x, float* y, int out_dim, int in_dim) {
+    for (int i = 0; i < out_dim; i++) {
+        const float* row = W + (size_t)i * in_dim;
+        float sum = 0.0f;
+        for (int j = 0; j < in_dim; j++) sum += row[j] * x[j];
+        y[i] = sum;
+    }
+}
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+inline void matmul_neon(const float* W, const float* x, float* y, int out_dim, int in_dim) {
+    for (int i = 0; i < out_dim; i++) {
+        const float* row = W + (size_t)i * in_dim;
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 8 <= in_dim; j += 8) {
+            float32x4_t w0 = vld1q_f32(row + j);
+            float32x4_t w1 = vld1q_f32(row + j + 4);
+            float32x4_t x0 = vld1q_f32(x + j);
+            float32x4_t x1 = vld1q_f32(x + j + 4);
+            acc0 = vfmaq_f32(acc0, w0, x0);
+            acc1 = vfmaq_f32(acc1, w1, x1);
+        }
+        float32x4_t acc = vaddq_f32(acc0, acc1);
+        float sum = vaddvq_f32(acc);
+        for (; j < in_dim; j++) sum += row[j] * x[j];
+        y[i] = sum;
+    }
+}
+#endif
+
+inline void matmul(const float* W, const float* x, float* y, int out_dim, int in_dim) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    matmul_neon(W, x, y, out_dim, in_dim);
+#else
+    matmul_scalar(W, x, y, out_dim, in_dim);
+#endif
+}
+
+// ============================================================================
+// matmul_transposed — W tiene shape [in_dim, out_dim] (formato GGUF/llama.cpp)
+// Calcula: y[o] = sum_i W[i][o] * x[i]
+// ============================================================================
+inline void matmul_transposed_scalar(const float* W, const float* x, float* y, int in_dim, int out_dim) {
+    for (int o = 0; o < out_dim; o++) {
+        y[o] = 0.0f;
+    }
+    for (int i = 0; i < in_dim; i++) {
+        float xi = x[i];
+        const float* row = W + (size_t)i * out_dim;
+        for (int o = 0; o < out_dim; o++) {
+            y[o] += row[o] * xi;
+        }
+    }
+}
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+inline void matmul_transposed_neon(const float* W, const float* x, float* y, int in_dim, int out_dim) {
+    // Inicializar y = 0
+    for (int o = 0; o < out_dim; o++) y[o] = 0.0f;
+
+    for (int i = 0; i < in_dim; i++) {
+        float xi = x[i];
+        float32x4_t x_vec = vdupq_n_f32(xi);
+        const float* row = W + (size_t)i * out_dim;
+
+        int o = 0;
+        for (; o + 4 <= out_dim; o += 4) {
+            float32x4_t acc = vld1q_f32(y + o);
+            float32x4_t w = vld1q_f32(row + o);
+            acc = vfmaq_f32(acc, w, x_vec);
+            vst1q_f32(y + o, acc);
+        }
+        for (; o < out_dim; o++) {
+            y[o] += row[o] * xi;
+        }
+    }
+}
+#endif
+
+inline void matmul_transposed(const float* W, const float* x, float* y, int in_dim, int out_dim) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    matmul_transposed_neon(W, x, y, in_dim, out_dim);
+#else
+    matmul_transposed_scalar(W, x, y, in_dim, out_dim);
+#endif
+}
+
+// ============================================================================
+// RMSNorm
+// ============================================================================
+inline void rmsnorm(float* out, const float* x, const float* weight, int n, float eps = 1e-6f) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float scale = 1.0f / std::sqrt(ss / n + eps);
+    for (int i = 0; i < n; i++) out[i] = x[i] * scale * weight[i];
+}
+
+// ============================================================================
+// SiLU / SwiGLU
+// ============================================================================
+inline void silu_inplace(float* x, int n) {
+    for (int i = 0; i < n; i++) x[i] = x[i] / (1.0f + std::exp(-x[i]));
+}
+
+// ============================================================================
+// Softmax in-place
+// ============================================================================
+inline void softmax_inplace(float* x, int n) {
+    if (n <= 0) return;
+    float max_val = x[0];
+    for (int i = 1; i < n; i++) if (x[i] > max_val) max_val = x[i];
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) { x[i] = std::exp(x[i] - max_val); sum += x[i]; }
+    if (sum > 0.0f) {
+        for (int i = 0; i < n; i++) x[i] /= sum;
+    }
+}
+
+
+// ============================================================================
+// Multi-Head Attention completa (con GQA)
+// ============================================================================
+class MultiHeadAttention {
+    AttentionConfig cfg_;
+    RoPE rope_;
+
+public:
+    explicit MultiHeadAttention(const AttentionConfig& cfg)
+        : cfg_(cfg), rope_(cfg.d_head, cfg.rope_theta, cfg.max_seq_len) {}
+
+    // Forward de un solo token (modo decode).
+    // - q_in: [n_heads * d_head]
+    // - k_in, v_in: [n_kv_heads * d_head]
+    // - out: [n_heads * d_head]
+    void forward(
+        const float* q_in,
+        const float* k_in,
+        const float* v_in,
+        KVCache& cache,
+        int layer_idx,
+        int pos,
+        float* out
+    ) const {
+        int H = cfg_.n_heads;
+        int HKV = cfg_.n_kv_heads_eff();
+        int D = cfg_.d_head;
+        int G = H / HKV;
+
+        std::vector<float> q(q_in, q_in + H * D);
+        std::vector<float> k_new(k_in, k_in + HKV * D);
+
+        // 1. Aplicar RoPE
+        for (int h = 0; h < H; h++)   rope_.apply(q.data() + h * D, pos);
+        for (int h = 0; h < HKV; h++) rope_.apply(k_new.data() + h * D, pos);
+
+        // 2. Guardar K, V en cache
+        std::memcpy(cache.k_ptr(layer_idx, pos), k_new.data(), HKV * D * sizeof(float));
+        std::memcpy(cache.v_ptr(layer_idx, pos), v_in, HKV * D * sizeof(float));
+
+        int T = pos + 1;
+        float scale = 1.0f / std::sqrt((float)D);
+
+        std::vector<float> scores(T);
+        std::vector<float> attn_out(H * D, 0.0f);
+
+        // 3. Attention por cabeza
+        for (int h = 0; h < H; h++) {
+            int kv_h = h / G;  // GQA: varias cabezas Q comparten KV
+            const float* q_h = q.data() + h * D;
+
+            // scores = Q · K^T / sqrt(d_head)
+            for (int t = 0; t < T; t++) {
+                const float* k_t = cache.k_ptr(layer_idx, t) + kv_h * D;
+                float dot = 0.0f;
+                for (int d = 0; d < D; d++) dot += q_h[d] * k_t[d];
+                scores[t] = dot * scale;
+            }
+
+            // Softmax
+            softmax_inplace(scores.data(), T);
+
+            // attn = softmax · V
+            float* out_h = attn_out.data() + h * D;
+            for (int t = 0; t < T; t++) {
+                const float* v_t = cache.v_ptr(layer_idx, t) + kv_h * D;
+                float w = scores[t];
+                for (int d = 0; d < D; d++) out_h[d] += w * v_t[d];
+            }
+        }
+
+        std::memcpy(out, attn_out.data(), H * D * sizeof(float));
+    }
+
+    // Forward batch (prefill de prompt).
+    // - Q: [seq_len, n_heads * d_head]
+    // - K: [seq_len, n_kv_heads * d_head]
+    // - V: [seq_len, n_kv_heads * d_head]
+    // - out: [seq_len, n_heads * d_head]
+    void forwardBatch(
+        const float* Q, const float* K, const float* V,
+        int seq_len, int start_pos,
+        KVCache& cache, int layer_idx,
+        float* out
+    ) const {
+        int H = cfg_.n_heads;
+        int HKV = cfg_.n_kv_heads_eff();
+        int D = cfg_.d_head;
+        int G = H / HKV;
+
+        std::vector<float> q(Q, Q + (size_t)seq_len * H * D);
+        std::vector<float> k(K, K + (size_t)seq_len * HKV * D);
+
+        // 1. Aplicar RoPE + guardar en cache
+        for (int t = 0; t < seq_len; t++) {
+            int pos = start_pos + t;
+            for (int h = 0; h < H; h++)   rope_.apply(q.data() + (size_t)t * H * D + h * D, pos);
+            for (int h = 0; h < HKV; h++) rope_.apply(k.data() + (size_t)t * HKV * D + h * D, pos);
+
+            std::memcpy(cache.k_ptr(layer_idx, pos), k.data() + (size_t)t * HKV * D, HKV * D * sizeof(float));
+            std::memcpy(cache.v_ptr(layer_idx, pos), V + (size_t)t * HKV * D, HKV * D * sizeof(float));
+        }
+
+        // 2. Attention con causal mask
+        float scale = 1.0f / std::sqrt((float)D);
+        int T = start_pos + seq_len;
+
+        std::vector<float> scores(T);
+
+        for (int t = 0; t < seq_len; t++) {
+            int pos = start_pos + t;
+            for (int h = 0; h < H; h++) {
+                int kv_h = h / G;
+                const float* q_h = q.data() + (size_t)t * H * D + h * D;
+
+                for (int s = 0; s <= pos; s++) {
+                    const float* k_s = cache.k_ptr(layer_idx, s) + kv_h * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; d++) dot += q_h[d] * k_s[d];
+                    scores[s] = dot * scale;
+                }
+                for (int s = pos + 1; s < T; s++) scores[s] = -1e9f;
+
+                softmax_inplace(scores.data(), pos + 1);
+
+                float* out_h = out + (size_t)t * H * D + h * D;
+                std::memset(out_h, 0, D * sizeof(float));
+                for (int s = 0; s <= pos; s++) {
+                    const float* v_s = cache.v_ptr(layer_idx, s) + kv_h * D;
+                    float w = scores[s];
+                    for (int d = 0; d < D; d++) out_h[d] += w * v_s[d];
+                }
+            }
+        }
+    }
+};
+
+
+// ============================================================================
+// SwiGLU FFN (feed-forward de Llama/Qwen)
+// ============================================================================
+class SwiGLUFFN {
+    int d_model_;
+    int d_ff_;
+    std::vector<float> w_gate_;   // [d_ff, d_model]
+    std::vector<float> w_up_;     // [d_ff, d_model]
+    std::vector<float> w_down_;   // [d_model, d_ff]
+
+public:
+    SwiGLUFFN(int d_model, int d_ff) : d_model_(d_model), d_ff_(d_ff) {
+        w_gate_.resize((size_t)d_ff * d_model);
+        w_up_.resize((size_t)d_ff * d_model);
+        w_down_.resize((size_t)d_model * d_ff);
+    }
+
+    void loadWeights(const float* gate, const float* up, const float* down) {
+        std::memcpy(w_gate_.data(), gate, w_gate_.size() * sizeof(float));
+        std::memcpy(w_up_.data(),   up,   w_up_.size()   * sizeof(float));
+        std::memcpy(w_down_.data(), down, w_down_.size() * sizeof(float));
+    }
+
+    // y = (silu(x·W_gate) ⊙ (x·W_up)) · W_down^T
+    void forward(const float* x, float* out) const {
+        std::vector<float> gate(d_ff_), up(d_ff_);
+
+        // gate = x · W_gate^T
+        for (int i = 0; i < d_ff_; i++) {
+            const float* row = w_gate_.data() + (size_t)i * d_model_;
+            float sum = 0.0f;
+            for (int j = 0; j < d_model_; j++) sum += row[j] * x[j];
+            gate[i] = sum;
+        }
+        // up = x · W_up^T
+        for (int i = 0; i < d_ff_; i++) {
+            const float* row = w_up_.data() + (size_t)i * d_model_;
+            float sum = 0.0f;
+            for (int j = 0; j < d_model_; j++) sum += row[j] * x[j];
+            up[i] = sum;
+        }
+        // silu(gate) ⊙ up
+        for (int i = 0; i < d_ff_; i++) {
+            gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+        }
+        // out = gate · W_down^T
+        for (int i = 0; i < d_model_; i++) {
+            const float* row = w_down_.data() + (size_t)i * d_ff_;
+            float sum = 0.0f;
+            for (int j = 0; j < d_ff_; j++) sum += row[j] * gate[j];
+            out[i] = sum;
+        }
+    }
+};
+
+} // namespace qnss
